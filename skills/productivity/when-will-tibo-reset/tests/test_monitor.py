@@ -106,6 +106,61 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(monitor.run_check(self.config_path), 0)
         self.assertEqual(self.notifications, [])
 
+    def test_legacy_baseline_preserves_history_and_ignores_bulk_metadata_changes(self):
+        events = [self.event(f"old-{index}") for index in range(55)]
+        state_path = self.directory / "state.json"
+        legacy_records = {
+            event["id"]: {"hash": "old-digest", "status": event["status"]}
+            for event in events
+        }
+        legacy_records["absent"] = {"hash": "old-digest", "status": "confirmed"}
+        state_path.write_text(json.dumps({
+            "initialized": True,
+            "initialized_at": "2026-09-23T00:00:00Z",
+            "events": legacy_records,
+        }))
+        FeedHandler.payload["events"] = events
+        self.assertEqual(monitor.run_check(self.config_path), 0)
+        self.assertEqual(self.notifications, [])
+        migrated = json.loads(state_path.read_text())
+        self.assertEqual(set(migrated["events"]), set(legacy_records))
+        self.assertEqual(migrated["initialized_at"], "2026-09-23T00:00:00Z")
+
+        for event in events:
+            event.update(title="改写标题", updatedAt="2026-11-06T09:57:00Z", metadata="new")
+        self.assertEqual(monitor.run_check(self.config_path), 0)
+        self.assertEqual(self.notifications, [])
+
+        events[0]["status"] = "confirmed"
+        self.assertEqual(monitor.run_check(self.config_path), 0)
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(self.notifications.pop()["local"].count("[更新]"), 1)
+
+        new_event = self.event("new")
+        url = "https://x.com/thsottiaux/status/2117035794678546764"
+        new_event["posts"] = [{"url": url}]
+        events.append(new_event)
+        self.assertEqual(monitor.run_check(self.config_path), 0)
+        self.assertEqual(len(self.notifications), 1)
+        self.assertIn("[新增]", self.notifications[0]["local"])
+        self.assertEqual(self.notifications[0]["source_url"], url)
+
+    def test_post_identity_and_schedule_window_drive_updates(self):
+        event = self.event("existing")
+        event["posts"] = [{"url": "https://x.com/example/status/123"}]
+        event["schedule"] = {"from": "2026-11-06", "label": "原文案"}
+        previous = {event["id"]: monitor.event_record(event)}
+        event["posts"] = [{"url": "https://twitter.com/example/status/123?s=20", "text": "新译文"}]
+        event["schedule"]["label"] = "新文案"
+        self.assertEqual(monitor.find_changes([event], previous)[0], [])
+        event["posts"].append({"url": "https://x.com/example/status/456"})
+        changes, current = monitor.find_changes([event], previous)
+        self.assertEqual(len(changes), 1)
+        event["posts"].reverse()
+        self.assertEqual(monitor.find_changes([event], current)[0], [])
+        event["schedule"]["from"] = "2026-11-07"
+        self.assertEqual(len(monitor.find_changes([event], current)[0]), 1)
+
     def test_removed_then_reintroduced_event_is_not_treated_as_new(self):
         FeedHandler.payload["events"] = [self.event("event-1")]
         self.assertEqual(monitor.run_check(self.config_path), 0)

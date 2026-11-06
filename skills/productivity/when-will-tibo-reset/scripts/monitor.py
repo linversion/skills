@@ -3,9 +3,9 @@
 
 import argparse
 import datetime as dt
-import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,17 +73,26 @@ def fetch_feed(config):
     return payload
 
 
-def event_digest(event):
-    canonical = json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+def post_key(post):
+    url = str(post.get("url") or "").strip()
+    match = re.match(r"https?://(?:www\.)?(?:x|twitter)\.com/[^?#]+/status/(\d+)(?:[/?#]|$)", url)
+    if match:
+        return "x:" + match[1]
+    if url:
+        return url.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    return str(post.get("id") or post.get("publishedAt") or "").strip()
 
 
 def event_record(event):
+    schedule = event.get("schedule")
+    if not isinstance(schedule, dict):
+        schedule = {}
     return {
-        "hash": event_digest(event),
         "title": str(event.get("title") or event.get("label") or "未命名动态"),
         "status": str(event.get("status") or ""),
         "updated_at": str(event.get("updatedAt") or event.get("createdAt") or ""),
+        "post_keys": sorted(set(filter(None, map(post_key, event.get("posts") or [])))),
+        "schedule_window": [str(schedule.get(field) or "").strip() for field in ("from", "through")],
     }
 
 
@@ -94,11 +103,19 @@ def find_changes(events, previous_records):
         event_id = event["id"]
         current = event_record(event)
         previous = previous_records.get(event_id)
-        previous_hash = previous.get("hash") if isinstance(previous, dict) else previous
         if previous is None:
             changes.append({"kind": "new", "event": event, "previous": None})
-        elif previous_hash != current["hash"]:
-            changes.append({"kind": "updated", "event": event, "previous": previous})
+        elif isinstance(previous, dict):
+            # Older records only know the status. Learn the other fields on
+            # their first successful fetch while still reporting status changes.
+            known_posts = set(previous.get("post_keys", []))
+            if (
+                current["status"] != previous.get("status", "")
+                or ("post_keys" in previous and set(current["post_keys"]) - known_posts)
+                or ("schedule_window" in previous and current["schedule_window"] != previous["schedule_window"])
+            ):
+                changes.append({"kind": "updated", "event": event, "previous": previous})
+            current["post_keys"] = sorted(known_posts.union(current["post_keys"]))
         merged_records[event_id] = current
     changes.sort(
         key=lambda item: str(
