@@ -2,6 +2,7 @@
 """Install and manage the AIHot Codex reset monitor LaunchAgent."""
 
 import argparse
+import datetime as dt
 import json
 import os
 import plistlib
@@ -236,17 +237,72 @@ def run_monitor(test=False, channel=None):
 def redact_status(config):
     state_path = data_dir() / "state.json"
     state = {}
+    state_error = False
     try:
         with state_path.open("r", encoding="utf-8") as handle:
             state = json.load(handle)
     except FileNotFoundError:
         pass
+    except (json.JSONDecodeError, UnicodeError, OSError):
+        state_error = True
+    if not isinstance(state, dict):
+        state = {}
+        state_error = True
     webhooks = config.get("webhooks", {})
     keywords = config.get("webhook_keywords", {})
+    health = state.get("health", {})
+    if not isinstance(health, dict):
+        health = {}
+        state_error = True
+    queue = state.get("pending_notifications", [])
+    if not isinstance(queue, list) or any(not isinstance(entry, dict) for entry in queue):
+        queue = []
+        state_error = True
+    installed = launch_agent_path().exists()
+    loaded = is_loaded()
+    interval = read_interval()
+    last_success = health.get("last_success_at") or state.get("last_checked_at")
+    try:
+        parsed_success = dt.datetime.fromisoformat(str(last_success).replace("Z", "+00:00"))
+        if parsed_success.tzinfo is None:
+            parsed_success = parsed_success.replace(tzinfo=dt.timezone.utc)
+        elapsed = (dt.datetime.now(dt.timezone.utc) - parsed_success).total_seconds()
+    except (TypeError, ValueError):
+        elapsed = None
+    enabled_channels = set(channel for channel in ("feishu", "dingtalk", "wecom") if webhooks.get(channel))
+    if config.get("notifications", {}).get("macos", True):
+        enabled_channels.add("macos")
+    last_delivery = health.get("last_delivery", {})
+    if not isinstance(last_delivery, dict):
+        last_delivery = {}
+        state_error = True
+    delivery_failed = any(
+        isinstance(last_delivery.get(channel), dict) and last_delivery[channel].get("status") == "failed"
+        for channel in enabled_channels
+    )
+    if not installed:
+        status = "not_installed"
+    elif not loaded:
+        status = "not_loaded"
+    elif state_error:
+        status = "error"
+    elif health.get("consecutive_failures", 0) or queue or delivery_failed or not enabled_channels:
+        status = "degraded"
+    elif elapsed is None:
+        status = "unknown"
+    elif elapsed > 2 * (interval or DEFAULT_INTERVAL) + 300:
+        status = "stale"
+    else:
+        status = "healthy"
+    pending_by_channel = {
+        channel: sum(channel in entry.get("pending_channels", []) for entry in queue)
+        for channel in ("macos", "feishu", "dingtalk", "wecom")
+    }
     return {
-        "installed": launch_agent_path().exists(),
-        "loaded": is_loaded(),
-        "interval_seconds": read_interval(),
+        "status": status,
+        "installed": installed,
+        "loaded": loaded,
+        "interval_seconds": interval,
         "macos_notifications": bool(config.get("notifications", {}).get("macos", True)),
         "webhooks_configured": {
             "feishu": bool(webhooks.get("feishu")),
@@ -261,6 +317,16 @@ def redact_status(config):
         },
         "baseline_initialized": bool(state.get("initialized")),
         "last_checked_at": state.get("last_checked_at"),
+        "last_attempt_at": health.get("last_attempt_at"),
+        "last_success_at": last_success,
+        "feed_checked_at": state.get("feed_checked_at"),
+        "consecutive_failures": health.get("consecutive_failures", 0),
+        "last_error": health.get("last_error"),
+        "retry_after_until": state.get("retry_after_until"),
+        "pending_notification_count": len(queue),
+        "pending_by_channel": pending_by_channel,
+        "last_delivery": last_delivery,
+        "state_read_error": state_error,
         "known_event_count": len(state.get("events", {})) if isinstance(state.get("events"), dict) else 0,
         "data_directory": str(data_dir()),
     }

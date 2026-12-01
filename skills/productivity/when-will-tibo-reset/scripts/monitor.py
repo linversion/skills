@@ -2,8 +2,10 @@
 """Poll AIHot reset events and notify configured destinations."""
 
 import argparse
+import contextlib
 import datetime as dt
 import email.utils
+import fcntl
 import gzip
 import json
 import os
@@ -14,11 +16,20 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+import zlib
 from pathlib import Path
 
 
 DEFAULT_TIMEOUT = 20
 MIN_POLL_INTERVAL_SECONDS = 600
+REMINDER_INTERVAL_SECONDS = 24 * 60 * 60
+RATE_LIMIT_ALERT_SECONDS = 3 * 60 * 60
+CHANNELS = ("macos", "feishu", "dingtalk", "wecom")
+
+
+class InvalidFeedError(ValueError):
+    """The server responded but the feed cannot safely be processed."""
 
 
 def utc_now():
@@ -50,6 +61,18 @@ def atomic_write_json(path, payload, mode=0o600):
         raise
 
 
+@contextlib.contextmanager
+def state_lock(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(str(directory / "monitor.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
 def log(level, message, **fields):
     record = {"time": utc_now(), "level": level, "message": message}
     record.update(fields)
@@ -77,18 +100,33 @@ def fetch_feed(config, etag=None):
             response_etag = response.headers.get("ETag")
     except urllib.error.HTTPError as exc:
         if exc.code == 304:
-            return None, exc.headers.get("ETag") or etag
+            try:
+                return None, exc.headers.get("ETag") or etag
+            finally:
+                exc.close()
         raise
-    if content_encoding == "gzip":
-        raw = gzip.decompress(raw)
-    elif content_encoding and content_encoding != "identity":
-        raise ValueError("Unsupported API Content-Encoding: {}".format(content_encoding))
-    payload = json.loads(raw.decode("utf-8"))
+    try:
+        if content_encoding == "gzip":
+            raw = gzip.decompress(raw)
+        elif content_encoding and content_encoding != "identity":
+            raise InvalidFeedError("Unsupported API Content-Encoding")
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, EOFError, UnicodeError, json.JSONDecodeError, zlib.error) as exc:
+        raise InvalidFeedError("API response could not be decoded") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
-        raise ValueError("API response must contain an events array")
+        raise InvalidFeedError("API response must contain an events array")
+    if "schemaVersion" in payload and payload["schemaVersion"] != 1:
+        raise InvalidFeedError("Unsupported API schema version")
     for event in payload["events"]:
         if not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"]:
-            raise ValueError("Every event must contain a non-empty string id")
+            raise InvalidFeedError("Every event must contain a non-empty string id")
+        if not isinstance(event.get("status"), str) or not event["status"]:
+            raise InvalidFeedError("Every event must contain a non-empty status")
+        posts = event.get("posts")
+        if posts is not None and (not isinstance(posts, list) or any(not isinstance(post, dict) for post in posts)):
+            raise InvalidFeedError("Event posts must be an array of objects")
+        if event.get("schedule") is not None and not isinstance(event["schedule"], dict):
+            raise InvalidFeedError("Event schedule must be an object or null")
     return payload, response_etag
 
 
@@ -99,7 +137,7 @@ def retry_after_deadline(value):
     now = dt.datetime.now(dt.timezone.utc)
     try:
         deadline = now + dt.timedelta(seconds=max(0, int(value)))
-    except ValueError:
+    except (ValueError, OverflowError):
         try:
             deadline = email.utils.parsedate_to_datetime(value)
         except (TypeError, ValueError, OverflowError):
@@ -347,24 +385,30 @@ def macos_notification(config, title, body, source_url=None):
         raise FileNotFoundError("Native notification helper is missing; reinstall the monitor")
     with tempfile.TemporaryDirectory(prefix="aihot-notify-") as temporary:
         status_path = Path(temporary) / "status.txt"
-        subprocess.run(
-            [
-                "/usr/bin/open",
-                "-n",
-                "-W",
-                str(app_path),
-                "--args",
-                title,
-                body,
-                str(status_path),
-                str(source_url or ""),
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=60,
-        )
+        try:
+            subprocess.run(
+                [
+                    "/usr/bin/open",
+                    "-n",
+                    "-W",
+                    str(app_path),
+                    "--args",
+                    title,
+                    body,
+                    str(status_path),
+                    str(source_url or ""),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.CalledProcessError as exc:
+            status = status_path.read_text(encoding="utf-8").strip() if status_path.exists() else ""
+            if status.startswith(("permission-not-granted", "authorization-error", "submission-error")):
+                raise RuntimeError(status) from exc
+            raise
         status = status_path.read_text(encoding="utf-8").strip() if status_path.exists() else ""
         if status != "submitted":
             raise RuntimeError(status or "native notifier exited without a delivery status")
@@ -413,6 +457,25 @@ def webhook_payload(config, channel, title, body):
     return {"msgtype": "text", "text": {"content": message}}
 
 
+def delivery_failure(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return {"reason": "http_error", "http_status": exc.code}
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return {"reason": "timeout"}
+    if isinstance(exc, (urllib.error.URLError, ConnectionError)):
+        return {"reason": "network_error"}
+    if isinstance(exc, FileNotFoundError):
+        return {"reason": "notifier_missing"}
+    if isinstance(exc, RuntimeError):
+        if str(exc).startswith("permission-not-granted"):
+            return {"reason": "permission_denied"}
+        if str(exc).startswith("authorization-error"):
+            return {"reason": "authorization_error"}
+    if isinstance(exc, subprocess.CalledProcessError):
+        return {"reason": "notifier_failed"}
+    return {"reason": "submission_failed"}
+
+
 def notify(config, title, local_body, webhook_body, channels=None, webhook_title=None, macos_title=None, source_url=None):
     errors = []
     selected = set(channels or ("macos", "feishu", "dingtalk", "wecom"))
@@ -422,8 +485,9 @@ def notify(config, title, local_body, webhook_body, channels=None, webhook_title
             macos_notification(config, format_macos_title(macos_title or title), local_body, source_url)
             log("info", "macOS notification submitted")
         except Exception as exc:
-            errors.append("macos: {}".format(exc))
-            log("error", "macOS notification failed", error=str(exc))
+            detail = delivery_failure(exc)
+            errors.append({"channel": "macos", **detail})
+            log("error", "macOS notification failed", **detail)
 
     timeout = int(config.get("timeout_seconds", DEFAULT_TIMEOUT))
     webhooks = config.get("webhooks", {})
@@ -437,9 +501,227 @@ def notify(config, title, local_body, webhook_body, channels=None, webhook_title
             post_json(url, webhook_payload(config, channel, webhook_title or title, webhook_body), timeout)
             log("info", "webhook notification submitted", channel=channel)
         except Exception as exc:
-            errors.append("{}: {}".format(channel, exc))
-            log("error", "webhook notification failed", channel=channel, error=str(exc))
+            detail = delivery_failure(exc)
+            errors.append({"channel": channel, **detail})
+            log("error", "webhook notification failed", channel=channel, **detail)
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
     return errors
+
+
+def enabled_channels(config):
+    channels = []
+    if config.get("notifications", {}).get("macos", True):
+        channels.append("macos")
+    webhooks = config.get("webhooks", {})
+    channels.extend(channel for channel in CHANNELS[1:] if str(webhooks.get(channel) or "").strip())
+    return channels
+
+
+def prepare_state(state):
+    if not isinstance(state, dict):
+        raise ValueError("Invalid monitor state")
+    health = state.setdefault("health", {})
+    queue = state.setdefault("pending_notifications", [])
+    if not isinstance(health, dict) or not isinstance(queue, list):
+        raise ValueError("Invalid monitor health or notification queue")
+    health.setdefault("last_delivery", {})
+    return state
+
+
+def enqueue_notification(state, kind, title, local_body, webhook_body, channels, **fields):
+    if not channels:
+        return
+    entry = {
+        "id": str(uuid.uuid4()),
+        "kind": kind,
+        "created_at": utc_now(),
+        "title": title,
+        "local_body": local_body,
+        "webhook_body": webhook_body,
+        "pending_channels": list(channels),
+    }
+    entry.update(fields)
+    state["pending_notifications"].append(entry)
+
+
+def flush_notifications(config, state, state_path):
+    """Persist each channel's acknowledgement separately for at-least-once delivery."""
+    available = set(enabled_channels(config))
+    delivery = state["health"].setdefault("last_delivery", {})
+    blocked_channels = set()
+    for entry in list(state["pending_notifications"]):
+        for channel in list(entry.get("pending_channels", [])):
+            if channel in blocked_channels:
+                continue
+            if channel not in available:
+                delivery[channel] = {"status": "disabled", "at": utc_now(), "kind": entry.get("kind")}
+                blocked_channels.add(channel)
+                atomic_write_json(state_path, state)
+                continue
+            try:
+                errors = notify(
+                    config,
+                    entry["title"],
+                    entry["local_body"],
+                    entry["webhook_body"],
+                    channels=[channel],
+                    webhook_title=entry.get("webhook_title"),
+                    macos_title=entry.get("macos_title"),
+                    source_url=entry.get("source_url"),
+                )
+            except Exception as exc:
+                log("error", "notification dispatch failed", channel=channel, error_type=type(exc).__name__)
+                errors = [channel]
+            status = "failed" if errors else "submitted"
+            delivery[channel] = {"status": status, "at": utc_now(), "kind": entry.get("kind")}
+            if errors and isinstance(errors[0], dict):
+                delivery[channel].update({key: errors[0][key] for key in ("reason", "http_status") if key in errors[0]})
+            if errors:
+                blocked_channels.add(channel)
+            if not errors:
+                entry["pending_channels"].remove(channel)
+                incident = state["health"].get("incident")
+                if entry.get("kind") == "failure" and isinstance(incident, dict) and incident.get("id") == entry.get("incident_id"):
+                    notified = incident.setdefault("notified_channels", [])
+                    if channel not in notified:
+                        notified.append(channel)
+                    incident.setdefault("last_alert_queued_at", {})[channel] = utc_now()
+            if not entry["pending_channels"]:
+                state["pending_notifications"].remove(entry)
+            atomic_write_json(state_path, state)
+    return bool(state["pending_notifications"])
+
+
+def classify_failure(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 429:
+            kind = "rate_limit"
+        elif exc.code >= 500:
+            kind = "server"
+        else:
+            kind = "http"
+        return {"kind": kind, "http_status": exc.code, "at": utc_now()}
+    if isinstance(exc, InvalidFeedError):
+        return {"kind": "invalid_response", "at": utc_now()}
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return {"kind": "network", "at": utc_now()}
+    return {"kind": "monitor", "at": utc_now()}
+
+
+def failure_description(error, language):
+    english = normalize_language(language) == "en"
+    code = error.get("http_status")
+    if code:
+        return "API returned HTTP {}".format(code) if english else "接口返回 HTTP {}".format(code)
+    descriptions = {
+        "invalid_response": ("API response could not be read", "接口响应格式无法解析"),
+        "network": ("Network request failed", "网络请求失败"),
+        "monitor": ("Monitor could not complete the check", "监控未能完成检查"),
+    }
+    return descriptions.get(error.get("kind"), descriptions["monitor"])[0 if english else 1]
+
+
+def queue_failure_alert(state, config):
+    health = state["health"]
+    incident = health.get("incident")
+    error = health.get("last_error")
+    if not isinstance(incident, dict) or not isinstance(error, dict):
+        return
+    kind = error.get("kind")
+    if kind in ("network", "server") and health.get("consecutive_failures", 0) < 2:
+        return
+    now = dt.datetime.now(dt.timezone.utc)
+    started = parsed_utc_datetime(incident.get("started_at"))
+    if kind == "rate_limit" and (not started or (now - started).total_seconds() < RATE_LIMIT_ALERT_SECONDS):
+        return
+
+    last_queued = incident.setdefault("last_alert_queued_at", {})
+    due_channels = []
+    for channel in enabled_channels(config):
+        pending = any(
+            entry.get("kind") == "failure"
+            and entry.get("incident_id") == incident["id"]
+            and channel in entry.get("pending_channels", [])
+            for entry in state["pending_notifications"]
+        )
+        last = parsed_utc_datetime(last_queued.get(channel))
+        if not pending and (not last or (now - last).total_seconds() >= REMINDER_INTERVAL_SECONDS):
+            due_channels.append(channel)
+    if not due_channels:
+        return
+
+    language = normalize_language(config.get("language"))
+    description = failure_description(error, language)
+    last_success = format_local_datetime(state.get("last_checked_at"))
+    if language == "en":
+        title = "Monitor problem"
+        body = "{}. Last successful check: {}. Check monitor status for details.".format(
+            description, last_success or "none yet"
+        )
+    else:
+        title = "监控异常"
+        body = "{}。最近成功检查：{}。请查看监控状态。".format(description, last_success or "尚无")
+    enqueue_notification(state, "failure", title, body, body, due_channels, incident_id=incident["id"])
+    for channel in due_channels:
+        last_queued[channel] = now.isoformat()
+
+
+def record_failure(state, config, exc):
+    health = state["health"]
+    if not health.get("consecutive_failures") or not isinstance(health.get("incident"), dict):
+        health["incident"] = {"id": str(uuid.uuid4()), "started_at": utc_now(), "notified_channels": []}
+    health["consecutive_failures"] = int(health.get("consecutive_failures", 0)) + 1
+    health["last_error"] = classify_failure(exc)
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
+        deadline = retry_after_deadline(exc.headers.get("Retry-After") if exc.headers else None)
+        if deadline:
+            state["retry_after_until"] = deadline
+    queue_failure_alert(state, config)
+    log("error", "poll failed", **health["last_error"], consecutive_failures=health["consecutive_failures"])
+
+
+def record_success(state, config):
+    health = state["health"]
+    incident = health.pop("incident", None)
+    health["consecutive_failures"] = 0
+    health["last_success_at"] = utc_now()
+    state.pop("retry_after_until", None)
+    if not isinstance(incident, dict):
+        return
+    incident_id = incident.get("id")
+    state["pending_notifications"] = [
+        entry for entry in state["pending_notifications"]
+        if not (entry.get("kind") == "failure" and entry.get("incident_id") == incident_id)
+    ]
+    notified = incident.get("notified_channels", [])
+    if normalize_language(config.get("language")) == "en":
+        title = "Monitor recovered"
+        body = "The API check succeeded and monitoring has resumed."
+    else:
+        title = "监控已恢复"
+        body = "接口检查成功，监控已恢复。"
+    enqueue_notification(state, "recovery", title, body, body, notified, incident_id=incident_id)
+
+
+def queue_event_changes(state, config, changes):
+    language = normalize_language(config.get("language"))
+    local_body, webhook_body = build_messages(changes, language)
+    latest_event = changes[-1]["event"]
+    heading = display_event_title(latest_event, language)
+    if len(changes) > 1:
+        heading = (
+            "{} and {} other update(s)".format(heading, len(changes) - 1)
+            if language == "en" else "{} 等 {} 条动态".format(heading, len(changes))
+        )
+    title = (
+        "AIHot Codex reset update(s) ({})".format(len(changes))
+        if language == "en" else "AIHot Codex 重置动态（{}）".format(len(changes))
+    )
+    enqueue_notification(
+        state, "event", title, local_body, webhook_body, enabled_channels(config),
+        webhook_title=heading, macos_title=heading, source_url=event_source_url(latest_event),
+    )
 
 
 def run_check(config_path):
@@ -447,115 +729,83 @@ def run_check(config_path):
     if not isinstance(config, dict):
         raise ValueError("Missing or invalid config: {}".format(config_path))
     state_path = config_path.parent / "state.json"
-    state = load_json(state_path, default={})
-    previous_records = state.get("events", {}) if isinstance(state, dict) else {}
-    if not isinstance(previous_records, dict):
-        previous_records = {}
+    with state_lock(config_path.parent):
+        state = prepare_state(load_json(state_path, default={}))
+        return run_locked_check(config, state, state_path)
 
-    retry_after = parsed_utc_datetime(state.get("retry_after_until")) if isinstance(state, dict) else None
+
+def run_locked_check(config, state, state_path):
+    previous_records = state.get("events", {})
+    if not isinstance(previous_records, dict):
+        raise ValueError("Invalid event baseline")
+
+    retry_after = parsed_utc_datetime(state.get("retry_after_until"))
     now = dt.datetime.now(dt.timezone.utc)
     if retry_after and retry_after > now:
-        log(
-            "info",
-            "poll deferred until Retry-After expires",
-            retry_after_until=retry_after.isoformat(),
-        )
-        return 0
+        queue_failure_alert(state, config)
+        atomic_write_json(state_path, state)
+        log("info", "poll deferred until Retry-After expires", retry_after_until=retry_after.isoformat())
+        return 2 if flush_notifications(config, state, state_path) else 0
 
-    if (
-        isinstance(state, dict)
-        and state.get("etag_url") == config.get("url")
-        and urllib.parse.urlsplit(config.get("url", "")).hostname == "aihot.news"
-    ):
+    if state.get("etag_url") == config.get("url") and urllib.parse.urlsplit(config.get("url", "")).hostname == "aihot.news":
         last_checked = parsed_utc_datetime(state.get("last_checked_at"))
         if last_checked:
             next_allowed = last_checked + dt.timedelta(seconds=MIN_POLL_INTERVAL_SECONDS)
             if next_allowed > now:
-                log(
-                    "info",
-                    "poll skipped before minimum interval",
-                    next_poll_at=next_allowed.isoformat(),
-                )
-                return 0
+                queue_failure_alert(state, config)
+                atomic_write_json(state_path, state)
+                log("info", "poll skipped before minimum interval", next_poll_at=next_allowed.isoformat())
+                return 2 if flush_notifications(config, state, state_path) else 0
 
-    request_etag = None
-    if isinstance(state, dict) and state.get("etag_url") == config.get("url"):
-        request_etag = state.get("etag")
+    request_etag = state.get("etag") if state.get("etag_url") == config.get("url") and state.get("initialized") else None
+    state["health"]["last_attempt_at"] = utc_now()
+    state.pop("retry_after_until", None)
+    atomic_write_json(state_path, state)
     try:
         feed, response_etag = fetch_feed(config, request_etag)
-    except urllib.error.HTTPError as exc:
-        if exc.code in (429, 503):
-            deadline = retry_after_deadline(exc.headers.get("Retry-After") if exc.headers else None)
-            if deadline:
-                deferred_state = dict(state) if isinstance(state, dict) else {}
-                deferred_state["retry_after_until"] = deadline
-                atomic_write_json(state_path, deferred_state)
-        raise
+        initialized = bool(state.get("initialized"))
+        if feed is None:
+            if not initialized or not request_etag:
+                raise InvalidFeedError("Received 304 without an initialized baseline")
+            changes = []
+            merged_records = previous_records
+        else:
+            changes, merged_records = find_changes(feed["events"], previous_records)
+            if initialized and changes:
+                queue_event_changes(state, config, changes)
+    except Exception as exc:
+        try:
+            record_failure(state, config, exc)
+        finally:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+        atomic_write_json(state_path, state)
+        flush_notifications(config, state, state_path)
+        return 1
 
-    if feed is None:
-        next_state = dict(state) if isinstance(state, dict) else {}
-        next_state.update({
-            "schema_version": 1,
-            "initialized": True,
-            "initialized_at": next_state.get("initialized_at", utc_now()),
-            "last_checked_at": utc_now(),
-            "etag": response_etag,
-            "etag_url": config["url"],
-        })
-        next_state.pop("retry_after_until", None)
-        atomic_write_json(state_path, next_state)
-        log("info", "not modified", event_count=len(previous_records))
-        return 0
-
-    events = feed["events"]
-    initialized = bool(state.get("initialized")) if isinstance(state, dict) else False
-    changes, merged_records = find_changes(events, previous_records)
-    next_state = {
+    record_success(state, config)
+    state.update({
         "schema_version": 1,
         "initialized": True,
-        "initialized_at": state.get("initialized_at", utc_now()) if isinstance(state, dict) else utc_now(),
-        "last_checked_at": utc_now(),
-        "feed_checked_at": feed.get("checkedAt"),
+        "initialized_at": state.get("initialized_at", utc_now()),
+        "last_checked_at": state["health"]["last_success_at"],
         "etag": response_etag,
         "etag_url": config["url"],
         "events": merged_records,
-    }
-    next_state.pop("retry_after_until", None)
-    atomic_write_json(state_path, next_state)
-
-    if not initialized:
-        log("info", "baseline initialized", event_count=len(events))
-        return 0
-    if not changes:
-        log("info", "no changes", event_count=len(events))
-        return 0
-
-    language = normalize_language(config.get("language"))
-    local_body, webhook_body = build_messages(changes, language)
-    latest_event = changes[-1]["event"]
-    webhook_title = display_event_title(latest_event, language)
-    if len(changes) > 1:
-        webhook_title = (
-            "{} and {} other update(s)".format(webhook_title, len(changes) - 1)
-            if language == "en"
-            else "{} 等 {} 条动态".format(webhook_title, len(changes))
-        )
-    notification_title = (
-        "AIHot Codex reset update(s) ({})".format(len(changes))
-        if language == "en"
-        else "AIHot Codex 重置动态（{}）".format(len(changes))
-    )
-    errors = notify(
-        config,
-        notification_title,
-        local_body,
-        webhook_body,
-        webhook_title=webhook_title,
-        macos_title=webhook_title,
-        source_url=event_source_url(latest_event),
-    )
-    log("info", "changes detected", change_count=len(changes), delivery_errors=len(errors))
-    return 2 if errors else 0
+    })
+    if feed is not None:
+        state["feed_checked_at"] = feed.get("checkedAt")
+    # Commit the baseline and its pending messages together before any delivery.
+    atomic_write_json(state_path, state)
+    if feed is None:
+        log("info", "not modified", event_count=len(previous_records))
+    elif not initialized:
+        log("info", "baseline initialized", event_count=len(feed["events"]))
+    elif changes:
+        log("info", "changes detected", change_count=len(changes))
+    else:
+        log("info", "no changes", event_count=len(feed["events"]))
+    return 2 if flush_notifications(config, state, state_path) else 0
 
 
 def test_notification(config_path, channels=None):
@@ -564,12 +814,32 @@ def test_notification(config_path, channels=None):
         raise ValueError("Missing or invalid config: {}".format(config_path))
     if normalize_language(config.get("language")) == "en":
         title = "AIHot Monitor Test"
-        text = "This is a test notification. AIHot Codex reset monitoring is connected."
+        text = "This is a test notification from the AIHot Codex reset monitor."
     else:
         title = "AIHot 监控测试"
-        text = "这是一条测试通知。AIHot Codex 重置动态监控已连接。"
-    errors = notify(config, title, text, text, channels=channels, macos_title=title)
-    return 2 if errors else 0
+        text = "这是一条来自 AIHot Codex 重置动态监控的测试通知。"
+    selected = set(channels or enabled_channels(config))
+    available = set(enabled_channels(config))
+    state_path = config_path.parent / "state.json"
+    with state_lock(config_path.parent):
+        state = prepare_state(load_json(state_path, default={}))
+        delivery = state["health"].setdefault("last_delivery", {})
+        failed = False
+        for channel in CHANNELS:
+            if channel not in selected:
+                continue
+            if channel not in available:
+                delivery[channel] = {"status": "disabled", "at": utc_now(), "kind": "test"}
+                failed = True
+                log("error", "test notification channel is disabled", channel=channel)
+            else:
+                errors = notify(config, title, text, text, channels=[channel], macos_title=title)
+                delivery[channel] = {"status": "failed" if errors else "submitted", "at": utc_now(), "kind": "test"}
+                if errors and isinstance(errors[0], dict):
+                    delivery[channel].update({key: errors[0][key] for key in ("reason", "http_status") if key in errors[0]})
+                failed = failed or bool(errors)
+            atomic_write_json(state_path, state)
+    return 2 if failed else 0
 
 
 def parse_args(argv):
