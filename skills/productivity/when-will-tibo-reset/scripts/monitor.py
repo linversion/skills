@@ -3,6 +3,8 @@
 
 import argparse
 import datetime as dt
+import email.utils
+import gzip
 import json
 import os
 import re
@@ -10,11 +12,13 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 
 DEFAULT_TIMEOUT = 20
+MIN_POLL_INTERVAL_SECONDS = 600
 
 
 def utc_now():
@@ -52,25 +56,73 @@ def log(level, message, **fields):
     print(json.dumps(record, ensure_ascii=False, sort_keys=True), flush=True)
 
 
-def fetch_feed(config):
+def fetch_feed(config, etag=None):
+    headers = {
+        "User-Agent": config["user_agent"],
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
     request = urllib.request.Request(
         config["url"],
-        headers={
-            "User-Agent": config["user_agent"],
-            "Accept": "application/json",
-        },
+        headers=headers,
         method="GET",
     )
     timeout = int(config.get("timeout_seconds", DEFAULT_TIMEOUT))
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        raw = response.read()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            content_encoding = response.headers.get("Content-Encoding", "").strip().lower()
+            response_etag = response.headers.get("ETag")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return None, exc.headers.get("ETag") or etag
+        raise
+    if content_encoding == "gzip":
+        raw = gzip.decompress(raw)
+    elif content_encoding and content_encoding != "identity":
+        raise ValueError("Unsupported API Content-Encoding: {}".format(content_encoding))
     payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
         raise ValueError("API response must contain an events array")
     for event in payload["events"]:
         if not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"]:
             raise ValueError("Every event must contain a non-empty string id")
-    return payload
+    return payload, response_etag
+
+
+def retry_after_deadline(value):
+    value = str(value or "").strip()
+    if not value:
+        return None
+    now = dt.datetime.now(dt.timezone.utc)
+    try:
+        deadline = now + dt.timedelta(seconds=max(0, int(value)))
+    except ValueError:
+        try:
+            deadline = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=dt.timezone.utc)
+        deadline = deadline.astimezone(dt.timezone.utc)
+    return deadline.isoformat()
+
+
+def parsed_utc_datetime(value):
+    value = str(value or "").strip()
+    if not value:
+        return None
+    if value.endswith(("Z", "z")):
+        value = value[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
 
 
 def post_key(post):
@@ -400,7 +452,61 @@ def run_check(config_path):
     if not isinstance(previous_records, dict):
         previous_records = {}
 
-    feed = fetch_feed(config)
+    retry_after = parsed_utc_datetime(state.get("retry_after_until")) if isinstance(state, dict) else None
+    now = dt.datetime.now(dt.timezone.utc)
+    if retry_after and retry_after > now:
+        log(
+            "info",
+            "poll deferred until Retry-After expires",
+            retry_after_until=retry_after.isoformat(),
+        )
+        return 0
+
+    if (
+        isinstance(state, dict)
+        and state.get("etag_url") == config.get("url")
+        and urllib.parse.urlsplit(config.get("url", "")).hostname == "aihot.news"
+    ):
+        last_checked = parsed_utc_datetime(state.get("last_checked_at"))
+        if last_checked:
+            next_allowed = last_checked + dt.timedelta(seconds=MIN_POLL_INTERVAL_SECONDS)
+            if next_allowed > now:
+                log(
+                    "info",
+                    "poll skipped before minimum interval",
+                    next_poll_at=next_allowed.isoformat(),
+                )
+                return 0
+
+    request_etag = None
+    if isinstance(state, dict) and state.get("etag_url") == config.get("url"):
+        request_etag = state.get("etag")
+    try:
+        feed, response_etag = fetch_feed(config, request_etag)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (429, 503):
+            deadline = retry_after_deadline(exc.headers.get("Retry-After") if exc.headers else None)
+            if deadline:
+                deferred_state = dict(state) if isinstance(state, dict) else {}
+                deferred_state["retry_after_until"] = deadline
+                atomic_write_json(state_path, deferred_state)
+        raise
+
+    if feed is None:
+        next_state = dict(state) if isinstance(state, dict) else {}
+        next_state.update({
+            "schema_version": 1,
+            "initialized": True,
+            "initialized_at": next_state.get("initialized_at", utc_now()),
+            "last_checked_at": utc_now(),
+            "etag": response_etag,
+            "etag_url": config["url"],
+        })
+        next_state.pop("retry_after_until", None)
+        atomic_write_json(state_path, next_state)
+        log("info", "not modified", event_count=len(previous_records))
+        return 0
+
     events = feed["events"]
     initialized = bool(state.get("initialized")) if isinstance(state, dict) else False
     changes, merged_records = find_changes(events, previous_records)
@@ -410,8 +516,11 @@ def run_check(config_path):
         "initialized_at": state.get("initialized_at", utc_now()) if isinstance(state, dict) else utc_now(),
         "last_checked_at": utc_now(),
         "feed_checked_at": feed.get("checkedAt"),
+        "etag": response_etag,
+        "etag_url": config["url"],
         "events": merged_records,
     }
+    next_state.pop("retry_after_until", None)
     atomic_write_json(state_path, next_state)
 
     if not initialized:

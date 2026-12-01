@@ -14,9 +14,10 @@ from pathlib import Path
 
 
 LABEL = "com.aihot.codex-reset-monitor"
-DEFAULT_URL = "https://aihot.news/api/v1/codex-resets"
-DEFAULT_USER_AGENT = "aihot-api/1.0"
+DEFAULT_URL = "https://aihot.news/api/v1/codex-resets/recent"
+DEFAULT_USER_AGENT = "aihot-api/2.0.0"
 ACTOR_USER_AGENT_PREFIX = DEFAULT_USER_AGENT + " aihot-actor/"
+DEFAULT_INTERVAL = 3600
 
 
 def data_dir():
@@ -78,10 +79,12 @@ def default_config(existing=None):
     existing = existing or {}
     actor_id = str(existing.get("actor_id") or "").strip()
     user_agent = str(existing.get("user_agent") or "").strip()
+    managed_user_agent = user_agent.startswith("aihot-api/") and " aihot-actor/" in user_agent
 
     if actor_id:
-        user_agent = user_agent or ACTOR_USER_AGENT_PREFIX + actor_id
-    elif user_agent.startswith(ACTOR_USER_AGENT_PREFIX):
+        if not user_agent or managed_user_agent:
+            user_agent = ACTOR_USER_AGENT_PREFIX + actor_id
+    elif managed_user_agent:
         # Replace actor IDs from older skill versions with a per-install ID.
         actor_id = str(uuid.uuid4())
         user_agent = ACTOR_USER_AGENT_PREFIX + actor_id
@@ -180,7 +183,9 @@ def write_plist(interval_seconds):
             "--config",
             str(config_path()),
         ],
-        "RunAtLoad": True,
+        # command_install performs the initial fetch before loading this job.
+        # Avoid an immediate duplicate request against the 10-minute API.
+        "RunAtLoad": False,
         "StartInterval": int(interval_seconds),
         "ProcessType": "Background",
         "LowPriorityIO": True,
@@ -377,7 +382,7 @@ def parse_args(argv):
     install = subparsers.add_parser("install", help="initialize and load the hourly LaunchAgent")
     install.add_argument("--url", default=DEFAULT_URL)
     install.add_argument("--user-agent", help="override the default per-install API user agent")
-    install.add_argument("--interval", type=int, default=3600)
+    install.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
     install.add_argument("--language", choices=("zh", "en"), help="notification language")
     install.add_argument("--disable-macos", action="store_true")
     add_webhook_arguments(install)
@@ -408,7 +413,7 @@ def parse_args(argv):
 
 def main(argv=None):
     args = parse_args(argv or sys.argv[1:])
-    if getattr(args, "interval", 3600) < 60:
+    if getattr(args, "interval", DEFAULT_INTERVAL) < 60:
         print("Interval must be at least 60 seconds.", file=sys.stderr)
         return 2
     return args.handler(args)

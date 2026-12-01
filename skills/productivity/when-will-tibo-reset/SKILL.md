@@ -1,6 +1,6 @@
 ---
 name: when-will-tibo-reset
-description: 在 macOS 上安装、配置和管理 AIHot Codex 重置动态监控。每小时轮询 aihot.news API，识别新增事件和已有事件的状态更新，用 macOS 系统通知提醒，并可选转发到飞书、钉钉或企业微信机器人 webhook。用户提到 AIHot、Codex 重置动态、额度重置提醒、每小时监控、系统通知、飞书/钉钉/企业微信 webhook 通知，或希望查看、测试、停止这项监控时，都应使用此 skill。
+description: 在 macOS 上安装、配置和管理 AIHot Codex 重置动态监控。默认每小时压缩轮询 aihot.news v1 最近动态接口，识别新增事件和已有事件的状态更新，用 macOS 系统通知提醒，并可选转发到飞书、钉钉或企业微信机器人 webhook。用户提到 AIHot、Codex 重置动态、额度重置提醒、定时监控、系统通知、飞书/钉钉/企业微信 webhook 通知，或希望查看、测试、停止这项监控时，都应使用此 skill。
 ---
 
 # When will Tibo reset
@@ -36,6 +36,8 @@ description: 在 macOS 上安装、配置和管理 AIHot Codex 重置动态监�
 python3 "$SKILL_DIR/scripts/manage.py" <command>
 ```
 
+监控默认读取 `https://aihot.news/api/v1/codex-resets/recent`。请求必须带 `Accept-Encoding: gzip`，并在同一 URL 上保存和发送 ETag；遇到 429 或 503 时遵守 `Retry-After`。不要改回已停用的 `/api/public/*` 接口，也不要高于每 10 分钟一次的频率读取重置动态接口。
+
 ### 安装或重新启用
 
 ```bash
@@ -43,7 +45,7 @@ python3 "$SKILL_DIR/scripts/manage.py" install
 python3 "$SKILL_DIR/scripts/manage.py" install --language en
 ```
 
-安装会先访问一次接口建立基线，再注册每 3600 秒执行一次的 LaunchAgent。成功后告诉用户：已建立基线、定时任务是否已加载、Webhook 当前是否启用。
+安装会先访问一次压缩接口建立或更新基线，再注册默认每 3600 秒执行一次的 LaunchAgent。`RunAtLoad` 保持关闭，避免和安装时的首次请求重复读取；每次实际请求至少间隔 600 秒。可用 `install --interval <秒数>` 调整频率，但不能快于接口允许的 10 分钟间隔。成功后告诉用户：基线是否已更新、定时任务是否已加载、Webhook 当前是否启用。
 
 本地开发时，可将安装目录的 `runtime/monitor.py` 链接到本 skill 的 `scripts/monitor.py`，将 `runtime/When will Tibo reset.app` 链接到 `assets/When will Tibo reset.app`。切换前备份原文件，并保留配置中的通知助手路径。安装脚本会保留这两个指向当前源文件的符号链接。源目录需保持可访问；脚本修改会在下次轮询生效，Swift 源码修改需先重新构建通知助手 App。
 

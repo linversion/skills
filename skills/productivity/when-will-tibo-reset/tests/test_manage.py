@@ -41,7 +41,7 @@ class ManageTests(unittest.TestCase):
 
         self.assertEqual(
             config["user_agent"],
-            "aihot-api/1.0 aihot-actor/{}".format(actor_id),
+            "aihot-api/2.0.0 aihot-actor/{}".format(actor_id),
         )
         self.assertEqual(manage.default_config(config)["actor_id"], actor_id)
         self.assertNotEqual(manage.default_config()["actor_id"], actor_id)
@@ -53,7 +53,7 @@ class ManageTests(unittest.TestCase):
         self.assertNotEqual(config["user_agent"], previous)
         self.assertEqual(
             config["user_agent"],
-            "aihot-api/1.0 aihot-actor/{}".format(config["actor_id"]),
+            "aihot-api/2.0.0 aihot-actor/{}".format(config["actor_id"]),
         )
 
     def test_preserves_an_explicit_custom_user_agent(self):
