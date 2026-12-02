@@ -17,6 +17,64 @@ SPEC.loader.exec_module(manage)
 
 
 class ManageTests(unittest.TestCase):
+    def test_install_preserves_custom_url_and_migrates_retired_aihot_url(self):
+        cases = (
+            ("https://example.invalid/custom-feed", [], "https://example.invalid/custom-feed"),
+            ("https://aihot.news/api/public/codex-resets", [], manage.DEFAULT_URL),
+            ("https://example.invalid/custom-feed", ["--url", "https://example.invalid/override"],
+             "https://example.invalid/override"),
+        )
+        for existing, options, expected in cases:
+            with self.subTest(existing=existing, options=options), \
+                    patch.object(manage, "load_config", return_value={"url": existing}), \
+                    patch.object(manage, "write_config") as write, \
+                    patch.object(manage, "copy_runtime"), \
+                    patch.object(manage, "run_monitor", return_value=1), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(manage.main(["install"] + options), 1)
+                self.assertEqual(write.call_args.args[0]["url"], expected)
+
+    def test_install_does_not_report_success_when_deferred_check_is_still_unhealthy(self):
+        for status in ({"baseline_initialized": False, "consecutive_failures": 1},
+                       {"baseline_initialized": True, "consecutive_failures": 1}):
+            with self.subTest(status=status), \
+                    patch.object(manage, "load_config", return_value={}), \
+                    patch.object(manage, "write_config"), \
+                    patch.object(manage, "copy_runtime"), \
+                    patch.object(manage, "run_monitor", return_value=0), \
+                    patch.object(manage, "redact_status", return_value=status), \
+                    patch.object(manage, "launchctl") as launchctl, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(manage.main(["install"]), 2)
+                self.assertIn("still incomplete or failing", stderr.getvalue())
+                launchctl.assert_not_called()
+
+    def test_install_interval_cannot_be_shorter_than_ten_minutes(self):
+        with patch.object(manage, "command_install", return_value=0) as install, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(manage.main(["install", "--interval", "599"]), 2)
+            self.assertIn("at least 600 seconds", stderr.getvalue())
+            install.assert_not_called()
+            self.assertEqual(manage.main(["install", "--interval", "600"]), 0)
+            self.assertEqual(install.call_args.args[0].interval, 600)
+
+    def test_install_reports_pending_delivery_without_claiming_baseline_request_failed(self):
+        for result, expected, unexpected in (
+            (1, "Baseline request failed", "work pending"),
+            (2, "notification or calendar work pending", "Baseline request failed"),
+        ):
+            with self.subTest(result=result), \
+                    patch.object(manage, "load_config", return_value={}), \
+                    patch.object(manage, "write_config"), \
+                    patch.object(manage, "copy_runtime"), \
+                    patch.object(manage, "run_monitor", return_value=result), \
+                    patch.object(manage, "launchctl") as launchctl, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(manage.main(["install"]), result)
+                self.assertIn(expected, stderr.getvalue())
+                self.assertNotIn(unexpected, stderr.getvalue())
+                launchctl.assert_not_called()
+
     def test_changing_language_preserves_existing_configuration(self):
         for app_name in ("AIHot Notifier.app", "Custom Notifier.app"):
             with self.subTest(app_name=app_name), tempfile.TemporaryDirectory() as directory:
@@ -70,9 +128,37 @@ class ManageTests(unittest.TestCase):
 
             runtime = Path(temporary_directory) / "runtime"
             self.assertTrue((runtime / "monitor.py").is_file())
+            self.assertTrue((runtime / "calendar_sync.py").is_file())
             self.assertTrue(
                 (runtime / "When will Tibo reset.app" / "Contents" / "MacOS" / "AIHotNotifier").is_file()
             )
+
+    def test_calendar_requires_opt_in_and_retains_identity_after_disable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"AIHOT_MONITOR_HOME": directory}), \
+                    patch.object(manage, "is_loaded", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(manage.default_config()["calendar"]["enabled"])
+                self.assertEqual(manage.main(["configure", "--enable-calendar"]), 0)
+                enabled = manage.load_config()["calendar"]
+                self.assertTrue(enabled["enabled"])
+                uuid.UUID(enabled["instance_id"])
+                self.assertEqual(manage.main(["configure", "--disable-calendar"]), 0)
+                disabled = manage.load_config()["calendar"]
+                self.assertFalse(disabled["enabled"])
+                self.assertEqual(disabled["instance_id"], enabled["instance_id"])
+
+    def test_enabling_calendar_updates_an_existing_copied_runtime(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / "runtime"
+            runtime.mkdir()
+            (runtime / "monitor.py").write_text("legacy runtime", encoding="utf-8")
+            with patch.dict(os.environ, {"AIHOT_MONITOR_HOME": directory}), \
+                    patch.object(manage, "is_loaded", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(manage.main(["configure", "--enable-calendar"]), 0)
+            self.assertEqual((runtime / "monitor.py").read_bytes(), SCRIPT.with_name("monitor.py").read_bytes())
+            self.assertTrue((runtime / "calendar_sync.py").is_file())
 
     def test_reinstall_preserves_runtime_links_to_skill_sources(self):
         with tempfile.TemporaryDirectory() as directory:

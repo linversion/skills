@@ -3,10 +3,12 @@
 
 import argparse
 import contextlib
+import copy
 import datetime as dt
 import email.utils
 import fcntl
 import gzip
+import importlib.util
 import json
 import os
 import re
@@ -26,10 +28,31 @@ MIN_POLL_INTERVAL_SECONDS = 600
 REMINDER_INTERVAL_SECONDS = 24 * 60 * 60
 RATE_LIMIT_ALERT_SECONDS = 3 * 60 * 60
 CHANNELS = ("macos", "feishu", "dingtalk", "wecom")
+_calendar_module = None
 
 
 class InvalidFeedError(ValueError):
     """The server responded but the feed cannot safely be processed."""
+
+
+class RetiredAPIError(ValueError):
+    """An AIHot endpoint known to have been retired is still configured."""
+
+
+def is_aihot_url(value):
+    try:
+        return urllib.parse.urlsplit(str(value or "")).hostname in ("aihot.news", "aihot.virxact.com")
+    except ValueError:
+        return False
+
+
+def is_retired_aihot_url(value):
+    try:
+        parsed = urllib.parse.urlsplit(str(value or ""))
+    except ValueError:
+        return False
+    return (parsed.hostname in ("aihot.news", "aihot.virxact.com") and
+            (parsed.path == "/api/public" or parsed.path.startswith("/api/public/")))
 
 
 def utc_now():
@@ -80,6 +103,8 @@ def log(level, message, **fields):
 
 
 def fetch_feed(config, etag=None):
+    if is_retired_aihot_url(config["url"]):
+        raise RetiredAPIError("AIHot legacy API is retired")
     headers = {
         "User-Agent": config["user_agent"],
         "Accept": "application/json",
@@ -156,11 +181,11 @@ def parsed_utc_datetime(value):
         value = value[:-1] + "+00:00"
     try:
         parsed = dt.datetime.fromisoformat(value)
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
 
 
 def post_key(post):
@@ -250,7 +275,8 @@ def latest_post(event):
     posts = event.get("posts") or []
     if not posts:
         return {}
-    return max(posts, key=lambda post: str(post.get("publishedAt") or ""))
+    return max(posts, key=lambda post: parsed_utc_datetime(post.get("publishedAt")) or
+               dt.datetime.min.replace(tzinfo=dt.timezone.utc))
 
 
 def event_source_url(event):
@@ -305,7 +331,8 @@ def schedule_text(schedule, language):
 def change_line(change, language="zh"):
     event = change["event"]
     english = normalize_language(language) == "en"
-    prefix = ("New" if change["kind"] == "new" else "Updated") if english else ("新增" if change["kind"] == "new" else "更新")
+    kind = change["kind"]
+    prefix = None if kind == "current" else (("New" if kind == "new" else "Updated") if english else ("新增" if kind == "new" else "更新"))
     title = display_event_title(event, language)
     status = str(event.get("status") or "")
     previous = change.get("previous")
@@ -317,7 +344,7 @@ def change_line(change, language="zh"):
     else:
         status_label = status_text(status, language)
     suffix = " [{}]".format(status_label) if status_label else ""
-    return "[{}] {}{}".format(prefix, title, suffix)
+    return "[{}] {}{}".format(prefix, title, suffix) if prefix else "{}{}".format(title, suffix)
 
 
 def build_messages(changes, language="zh"):
@@ -581,8 +608,9 @@ def flush_notifications(config, state, state_path):
                 blocked_channels.add(channel)
             if not errors:
                 entry["pending_channels"].remove(channel)
-                incident = state["health"].get("incident")
-                if entry.get("kind") == "failure" and isinstance(incident, dict) and incident.get("id") == entry.get("incident_id"):
+                incident_owner = state.get("calendar", {}) if entry.get("kind") == "calendar_failure" else state["health"]
+                incident = incident_owner.get("incident") if isinstance(incident_owner, dict) else None
+                if entry.get("kind") in ("failure", "calendar_failure") and isinstance(incident, dict) and incident.get("id") == entry.get("incident_id"):
                     notified = incident.setdefault("notified_channels", [])
                     if channel not in notified:
                         notified.append(channel)
@@ -594,6 +622,8 @@ def flush_notifications(config, state, state_path):
 
 
 def classify_failure(exc):
+    if isinstance(exc, RetiredAPIError):
+        return {"kind": "retired_api", "at": utc_now()}
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code == 429:
             kind = "rate_limit"
@@ -615,6 +645,8 @@ def failure_description(error, language):
     if code:
         return "API returned HTTP {}".format(code) if english else "接口返回 HTTP {}".format(code)
     descriptions = {
+        "retired_api": ("AIHot legacy API is retired; run manage.py install to migrate",
+                        "AIHot 旧接口已停用，请运行 manage.py install 迁移"),
         "invalid_response": ("API response could not be read", "接口响应格式无法解析"),
         "network": ("Network request failed", "网络请求失败"),
         "monitor": ("Monitor could not complete the check", "监控未能完成检查"),
@@ -724,6 +756,141 @@ def queue_event_changes(state, config, changes):
     )
 
 
+def load_calendar_module():
+    global _calendar_module
+    if _calendar_module is None:
+        path = Path(__file__).resolve().with_name("calendar_sync.py")
+        spec = importlib.util.spec_from_file_location("aihot_calendar_sync", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("calendar module unavailable")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _calendar_module = module
+    return _calendar_module
+
+
+def calendar_state_for(config, state):
+    settings = config.get("calendar", {})
+    if not isinstance(settings, dict) or not settings.get("enabled"):
+        return None
+    instance_id = str(settings.get("instance_id") or "").strip()
+    calendar = state.setdefault("calendar", {})
+    if not isinstance(calendar, dict):
+        raise ValueError("Invalid calendar state")
+    if calendar.get("instance_id") and calendar["instance_id"] != instance_id:
+        raise ValueError("Calendar instance does not match configuration")
+    calendar.setdefault("instance_id", instance_id)
+    calendar.setdefault("initialized", False)
+    calendar.setdefault("events", {})
+    calendar.setdefault("pending", {})
+    if not instance_id or not isinstance(calendar["events"], dict) or not isinstance(calendar["pending"], dict):
+        raise ValueError("Invalid calendar configuration")
+    return calendar
+
+
+def calendar_failure(state, config, reason):
+    calendar = state["calendar"]
+    calendar["consecutive_failures"] = int(calendar.get("consecutive_failures", 0)) + 1
+    calendar["last_error"] = {"reason": reason, "at": utc_now()}
+    incident = calendar.setdefault("incident", {"id": str(uuid.uuid4()), "notified_channels": []})
+    last_queued = incident.setdefault("last_alert_queued_at", {})
+    now = dt.datetime.now(dt.timezone.utc)
+    due = []
+    for channel in enabled_channels(config):
+        pending = any(
+            entry.get("kind") == "calendar_failure"
+            and entry.get("incident_id") == incident["id"]
+            and channel in entry.get("pending_channels", [])
+            for entry in state["pending_notifications"]
+        )
+        last = parsed_utc_datetime(last_queued.get(channel))
+        if not pending and (not last or (now - last).total_seconds() >= REMINDER_INTERVAL_SECONDS):
+            due.append(channel)
+    if normalize_language(config.get("language")) == "en":
+        title = "Calendar sync failed"
+        body = "The reset calendar could not be updated. Pending changes will be retried; check monitor status."
+    else:
+        title = "日历同步失败"
+        body = "无法更新重置日历，待同步内容会继续重试；请查看监控状态。"
+        if reason == "automation_denied":
+            body += " 请在系统设置的“隐私与安全性 → 自动化”中允许访问日历。"
+    enqueue_notification(state, "calendar_failure", title, body, body, due, incident_id=incident["id"])
+    for channel in due:
+        last_queued[channel] = now.isoformat()
+    log("error", "calendar sync failed", reason=reason)
+
+
+def calendar_recovered(state, config):
+    calendar = state["calendar"]
+    incident = calendar.pop("incident", None)
+    calendar["consecutive_failures"] = 0
+    calendar["last_error"] = None
+    calendar["last_success_at"] = utc_now()
+    if not isinstance(incident, dict):
+        return
+    incident_id = incident.get("id")
+    state["pending_notifications"] = [
+        entry for entry in state["pending_notifications"]
+        if not (entry.get("kind") == "calendar_failure" and entry.get("incident_id") == incident_id)
+    ]
+    if normalize_language(config.get("language")) == "en":
+        title, body = "Calendar sync recovered", "The reset calendar is up to date."
+    else:
+        title, body = "日历同步已恢复", "重置日历已更新。"
+    enqueue_notification(state, "calendar_recovery", title, body, body,
+                         incident.get("notified_channels", []), incident_id=incident_id)
+
+
+def flush_calendar(config, state, state_path):
+    settings = config.get("calendar", {})
+    if not isinstance(settings, dict) or not settings.get("enabled"):
+        return False
+    try:
+        calendar = calendar_state_for(config, state)
+        module = load_calendar_module()
+        instance_id = calendar["instance_id"]
+        name = str(settings.get("name") or module.CALENDAR_NAME)
+        if calendar.get("plan_error"):
+            return True
+        synced = False
+        if not calendar.get("calendar_uid"):
+            calendar["calendar_uid"] = module.ensure_calendar(instance_id, name)
+            synced = True
+            atomic_write_json(state_path, state)
+        for event_id in list(calendar["pending"]):
+            event_spec = calendar["pending"][event_id]
+            previous = calendar["events"].get(event_id, {})
+            previous_spec = previous.get("spec", {}) if isinstance(previous, dict) else {}
+            previous_notes = previous_spec.get("notes", "") if isinstance(previous_spec, dict) else ""
+            previous_uid = previous.get("uid", "") if isinstance(previous, dict) else ""
+            calendar_uid, event_uid = module.upsert_event(instance_id, event_id, event_spec, name, previous_notes, previous_uid)
+            calendar["calendar_uid"] = calendar_uid
+            calendar["events"][event_id] = {"uid": event_uid, "spec": event_spec}
+            del calendar["pending"][event_id]
+            synced = True
+            atomic_write_json(state_path, state)
+        if calendar.get("initialized") and (synced or calendar.get("last_error") or not calendar.get("last_success_at")):
+            calendar_recovered(state, config)
+            atomic_write_json(state_path, state)
+        return False
+    except Exception as exc:
+        if not isinstance(state.get("calendar"), dict):
+            state["calendar"] = {}
+        reason = getattr(exc, "reason", "calendar_sync_failed")
+        allowed_reasons = {"timeout", "automation_unavailable", "automation_denied", "duplicate_managed_items",
+                           "calendar_not_writable", "calendar_missing", "calendar_write_failed", "calendar_identifier_missing",
+                           "event_identifier_missing"}
+        calendar_failure(state, config, reason if reason in allowed_reasons else "calendar_sync_failed")
+        atomic_write_json(state_path, state)
+        return True
+
+
+def flush_pending(config, state, state_path):
+    calendar_failed = flush_calendar(config, state, state_path)
+    notification_pending = flush_notifications(config, state, state_path)
+    return calendar_failed or notification_pending
+
+
 def run_check(config_path):
     config = load_json(config_path)
     if not isinstance(config, dict):
@@ -745,20 +912,50 @@ def run_locked_check(config, state, state_path):
         queue_failure_alert(state, config)
         atomic_write_json(state_path, state)
         log("info", "poll deferred until Retry-After expires", retry_after_until=retry_after.isoformat())
-        return 2 if flush_notifications(config, state, state_path) else 0
+        return 2 if flush_pending(config, state, state_path) else 0
 
-    if state.get("etag_url") == config.get("url") and urllib.parse.urlsplit(config.get("url", "")).hostname == "aihot.news":
-        last_checked = parsed_utc_datetime(state.get("last_checked_at"))
-        if last_checked:
-            next_allowed = last_checked + dt.timedelta(seconds=MIN_POLL_INTERVAL_SECONDS)
+    # Reject retired endpoints locally before recording a network attempt, so
+    # migration to a working URL is not delayed by a request that never ran.
+    if is_retired_aihot_url(config.get("url")):
+        record_failure(state, config, RetiredAPIError("AIHot legacy API is retired"))
+        atomic_write_json(state_path, state)
+        flush_pending(config, state, state_path)
+        return 1
+
+    # Preserve the AIHot rate limit across switches to unrelated custom URLs.
+    # Include legacy fields so an existing installation retains its prior limit.
+    last_checked = (parsed_utc_datetime(state.get("last_checked_at"))
+                    if is_aihot_url(state.get("etag_url")) else None)
+    last_attempt_url = state.get("last_attempt_url", state.get("etag_url"))
+    last_attempt = (parsed_utc_datetime(state["health"].get("last_attempt_at"))
+                    if is_aihot_url(last_attempt_url) else None)
+    last_aihot_attempt = parsed_utc_datetime(state.get("last_aihot_attempt_at"))
+    last_history_attempt = parsed_utc_datetime(state.get("last_history_attempt_at"))
+    last_request = max((value for value in (last_checked, last_attempt, last_aihot_attempt,
+                                            last_history_attempt) if value), default=None)
+
+    if is_aihot_url(config.get("url")):
+        if last_request:
+            next_allowed = last_request + dt.timedelta(seconds=MIN_POLL_INTERVAL_SECONDS)
             if next_allowed > now:
                 queue_failure_alert(state, config)
                 atomic_write_json(state_path, state)
                 log("info", "poll skipped before minimum interval", next_poll_at=next_allowed.isoformat())
-                return 2 if flush_notifications(config, state, state_path) else 0
+                return 2 if flush_pending(config, state, state_path) else 0
 
     request_etag = state.get("etag") if state.get("etag_url") == config.get("url") and state.get("initialized") else None
-    state["health"]["last_attempt_at"] = utc_now()
+    settings = config.get("calendar", {})
+    calendar_enabled = isinstance(settings, dict) and settings.get("enabled")
+    calendar = state.get("calendar", {})
+    if calendar_enabled and (not isinstance(calendar, dict) or not calendar.get("initialized") or calendar.get("plan_error")):
+        request_etag = None
+    attempt_at = utc_now()
+    if is_aihot_url(config.get("url")):
+        state["last_aihot_attempt_at"] = attempt_at
+    elif last_request:
+        state["last_aihot_attempt_at"] = last_request.isoformat()
+    state["health"]["last_attempt_at"] = attempt_at
+    state["last_attempt_url"] = config.get("url")
     state.pop("retry_after_until", None)
     atomic_write_json(state_path, state)
     try:
@@ -780,8 +977,26 @@ def run_locked_check(config, state, state_path):
             if isinstance(exc, urllib.error.HTTPError):
                 exc.close()
         atomic_write_json(state_path, state)
-        flush_notifications(config, state, state_path)
+        flush_pending(config, state, state_path)
         return 1
+
+    if feed is not None and calendar_enabled:
+        try:
+            draft = copy.deepcopy(calendar_state_for(config, state))
+            language = normalize_language(config.get("language"))
+            messages = {change["event"]["id"]: build_messages([change], language)[0] for change in changes}
+
+            def current_message(event):
+                return build_messages([{"kind": "current", "event": event, "previous": None}], language)[0]
+
+            load_calendar_module().plan_feed(draft, feed, notes_by_event=messages, default_notes=current_message)
+            draft.pop("plan_error", None)
+            state["calendar"] = draft
+        except Exception:
+            if not isinstance(state.get("calendar"), dict):
+                state["calendar"] = {}
+            state["calendar"]["plan_error"] = True
+            calendar_failure(state, config, "calendar_plan_failed")
 
     record_success(state, config)
     state.update({
@@ -805,7 +1020,7 @@ def run_locked_check(config, state, state_path):
         log("info", "changes detected", change_count=len(changes))
     else:
         log("info", "no changes", event_count=len(feed["events"]))
-    return 2 if flush_notifications(config, state, state_path) else 0
+    return 2 if flush_pending(config, state, state_path) else 0
 
 
 def test_notification(config_path, channels=None):

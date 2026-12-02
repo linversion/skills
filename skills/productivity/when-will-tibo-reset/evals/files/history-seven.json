@@ -1,0 +1,363 @@
+{
+  "schemaVersion": 1,
+  "checkedAt": "2026-12-01T20:00:00+08:00",
+  "events": [
+    {
+      "id": "fixture-future-reset",
+      "type": "direct_reset",
+      "status": "announced",
+      "title": "额度重置预告",
+      "occurredOn": null,
+      "confirmedAt": null,
+      "schedule": {
+        "from": "2026-12-02T08:00:00+08:00",
+        "through": "2026-12-02T08:00:00+08:00",
+        "precision": "approximate",
+        "label": "模拟预告日期"
+      },
+      "estimate": null,
+      "presentation": {
+        "status": "announced",
+        "timeInferred": false,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-12-01T14:00:00+08:00",
+          "text": "模拟明日重置预告。",
+          "url": "https://example.invalid/posts/future-reset",
+          "id": "post-fixture-future-reset",
+          "stage": "预告",
+          "originalText": "Synthetic test post."
+        }
+      ],
+      "label": "全员重置",
+      "displayLabel": "额度重置",
+      "scope": "",
+      "createdAt": "2026-12-01T14:00:00+08:00",
+      "updatedAt": "2026-12-01T14:00:00+08:00",
+      "confirmationBasis": null,
+      "url": "https://example.invalid/events/fixture-future-reset"
+    },
+    {
+      "id": "fixture-card-1126",
+      "type": "reset_credit",
+      "status": "confirmed",
+      "title": "重置卡已发放",
+      "occurredOn": null,
+      "confirmedAt": "2026-11-26T15:26:00+08:00",
+      "schedule": null,
+      "estimate": null,
+      "presentation": {
+        "status": "confirmed",
+        "timeInferred": false,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-11-26T15:26:00+08:00",
+          "text": "模拟重置卡确认上线。",
+          "url": "https://example.invalid/posts/card-1126",
+          "id": "post-fixture-card-1126",
+          "stage": "确认",
+          "originalText": "Synthetic test post."
+        }
+      ],
+      "label": "发重置卡",
+      "displayLabel": "发重置卡",
+      "scope": "",
+      "createdAt": "2026-11-26T15:26:00+08:00",
+      "updatedAt": "2026-11-26T15:26:00+08:00",
+      "confirmationBasis": "source_post",
+      "url": "https://example.invalid/events/fixture-card-1126"
+    },
+    {
+      "id": "fixture-card-1125",
+      "type": "reset_credit",
+      "status": "announced",
+      "title": "重置卡已过预计发放时间，到账未核实",
+      "occurredOn": null,
+      "confirmedAt": null,
+      "schedule": null,
+      "estimate": {
+        "from": "2026-11-25T08:30:00+08:00",
+        "through": "2026-11-25T13:30:00+08:00",
+        "basis": "history",
+        "label": "模拟预计时段",
+        "reason": "模拟推算依据"
+      },
+      "presentation": {
+        "status": "likely_completed",
+        "timeInferred": false,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-11-25T02:43:00+08:00",
+          "text": "模拟发卡预告。",
+          "url": "https://example.invalid/posts/card-1125",
+          "id": "post-fixture-card-1125",
+          "stage": "预告",
+          "originalText": "Synthetic test post."
+        }
+      ],
+      "label": "发重置卡",
+      "displayLabel": "发重置卡",
+      "scope": "",
+      "createdAt": "2026-11-25T02:43:00+08:00",
+      "updatedAt": "2026-11-25T02:43:00+08:00",
+      "confirmationBasis": null,
+      "url": "https://example.invalid/events/fixture-card-1125"
+    },
+    {
+      "id": "fixture-card-1113",
+      "type": "reset_credit",
+      "status": "announced",
+      "title": "重置卡已过预计发放时间，到账未核实",
+      "occurredOn": null,
+      "confirmedAt": null,
+      "schedule": {
+        "from": "2026-11-13T06:59:00+08:00",
+        "through": "2026-11-13T06:59:00+08:00",
+        "precision": "approximate",
+        "label": "模拟预告日期"
+      },
+      "estimate": {
+        "from": "2026-11-13T07:00:00+08:00",
+        "through": "2026-11-13T10:00:00+08:00",
+        "basis": "history",
+        "label": "模拟预计时段",
+        "reason": "模拟推算依据"
+      },
+      "presentation": {
+        "status": "likely_completed",
+        "timeInferred": false,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-11-13T05:59:00+08:00",
+          "text": "模拟重置卡预计到账。",
+          "url": "https://example.invalid/posts/card-1113",
+          "id": "post-fixture-card-1113",
+          "stage": "预告",
+          "originalText": "Synthetic test post."
+        }
+      ],
+      "label": "发重置卡",
+      "displayLabel": "发重置卡",
+      "scope": "",
+      "createdAt": "2026-11-13T05:59:00+08:00",
+      "updatedAt": "2026-11-13T05:59:00+08:00",
+      "confirmationBasis": null,
+      "url": "https://example.invalid/events/fixture-card-1113"
+    },
+    {
+      "id": "fixture-card-1102",
+      "type": "reset_credit",
+      "status": "confirmed",
+      "title": "重置卡已发放",
+      "occurredOn": null,
+      "confirmedAt": "2026-11-02T07:27:00+08:00",
+      "schedule": null,
+      "estimate": null,
+      "presentation": {
+        "status": "confirmed",
+        "timeInferred": false,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-11-02T07:27:00+08:00",
+          "text": "模拟确认发卡。",
+          "url": "https://example.invalid/posts/card-1102",
+          "id": "post-fixture-card-1102",
+          "stage": "确认",
+          "originalText": "Synthetic test post."
+        }
+      ],
+      "label": "发重置卡",
+      "displayLabel": "发重置卡",
+      "scope": "",
+      "createdAt": "2026-11-02T07:27:00+08:00",
+      "updatedAt": "2026-11-02T07:27:00+08:00",
+      "confirmationBasis": "source_post",
+      "url": "https://example.invalid/events/fixture-card-1102"
+    },
+    {
+      "id": "fixture-card-1101",
+      "type": "reset_credit",
+      "status": "confirmed",
+      "title": "重置卡已发放",
+      "occurredOn": null,
+      "confirmedAt": "2026-11-01T08:43:00+08:00",
+      "schedule": {
+        "from": "2026-11-02T13:42:00+08:00",
+        "through": "2026-11-02T13:42:00+08:00",
+        "precision": "deadline",
+        "label": "模拟预告日期"
+      },
+      "estimate": null,
+      "presentation": {
+        "status": "confirmed",
+        "timeInferred": true,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-11-01T08:43:00+08:00",
+          "text": "模拟已确认发卡。",
+          "url": "https://example.invalid/posts/card-1101",
+          "id": "post-fixture-card-1101",
+          "stage": "确认",
+          "originalText": "Synthetic test post."
+        },
+        {
+          "id": "post-fixture-card-1101-announcement",
+          "publishedAt": "2026-10-31T13:42:00+08:00",
+          "stage": "预告",
+          "text": "模拟次日前发卡的旧预告。",
+          "originalText": "Synthetic announcement.",
+          "url": "https://example.invalid/posts/card-1101-announcement"
+        }
+      ],
+      "label": "发重置卡",
+      "displayLabel": "发重置卡",
+      "scope": "",
+      "createdAt": "2026-10-31T13:42:00+08:00",
+      "updatedAt": "2026-11-01T08:43:00+08:00",
+      "confirmationBasis": "source_post",
+      "url": "https://example.invalid/events/fixture-card-1101"
+    },
+    {
+      "id": "fixture-reset-1028",
+      "type": "direct_reset",
+      "status": "confirmed",
+      "title": "额度重置已完成",
+      "occurredOn": null,
+      "confirmedAt": "2026-10-28T14:29:00+08:00",
+      "schedule": null,
+      "estimate": null,
+      "presentation": {
+        "status": "confirmed",
+        "timeInferred": false,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-10-28T14:29:00+08:00",
+          "text": "模拟额度重置确认。",
+          "url": "https://example.invalid/posts/reset-1028",
+          "id": "post-fixture-reset-1028",
+          "stage": "确认",
+          "originalText": "Synthetic test post."
+        }
+      ],
+      "label": "全员重置",
+      "displayLabel": "额度重置",
+      "scope": "",
+      "createdAt": "2026-10-28T14:29:00+08:00",
+      "updatedAt": "2026-10-28T14:29:00+08:00",
+      "confirmationBasis": "source_post",
+      "url": "https://example.invalid/events/fixture-reset-1028"
+    },
+    {
+      "id": "fixture-reset-1026",
+      "type": "direct_reset",
+      "status": "announced",
+      "title": "额度重置已过预计时间，到账未核实",
+      "occurredOn": null,
+      "confirmedAt": null,
+      "schedule": {
+        "from": "2026-10-26T15:00:00+08:00",
+        "through": "2026-10-26T15:00:00+08:00",
+        "precision": "approximate",
+        "label": "模拟预告日期"
+      },
+      "estimate": {
+        "from": "2026-10-26T13:21:00+08:00",
+        "through": "2026-10-26T16:00:00+08:00",
+        "basis": "history",
+        "label": "模拟预计时段",
+        "reason": "模拟推算依据"
+      },
+      "presentation": {
+        "status": "likely_completed",
+        "timeInferred": false,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-10-26T13:21:00+08:00",
+          "text": "模拟额度重置预告。",
+          "url": "https://example.invalid/posts/reset-1026",
+          "id": "post-fixture-reset-1026",
+          "stage": "预告",
+          "originalText": "Synthetic test post."
+        }
+      ],
+      "label": "全员重置",
+      "displayLabel": "额度重置",
+      "scope": "",
+      "createdAt": "2026-10-26T13:21:00+08:00",
+      "updatedAt": "2026-10-26T13:21:00+08:00",
+      "confirmationBasis": null,
+      "url": "https://example.invalid/events/fixture-reset-1026"
+    },
+    {
+      "id": "fixture-reset-1025",
+      "type": "direct_reset",
+      "status": "confirmed",
+      "title": "额度重置已完成",
+      "occurredOn": null,
+      "confirmedAt": "2026-10-25T14:00:00+08:00",
+      "schedule": null,
+      "estimate": null,
+      "presentation": {
+        "status": "confirmed",
+        "timeInferred": false,
+        "scopeKnown": false,
+        "scopeLabel": null,
+        "kindExplicit": true
+      },
+      "posts": [
+        {
+          "publishedAt": "2026-10-25T14:00:00+08:00",
+          "text": "模拟更早的确认重置。",
+          "url": "https://example.invalid/posts/reset-1025",
+          "id": "post-fixture-reset-1025",
+          "stage": "确认",
+          "originalText": "Synthetic test post."
+        }
+      ],
+      "label": "全员重置",
+      "displayLabel": "额度重置",
+      "scope": "",
+      "createdAt": "2026-10-25T14:00:00+08:00",
+      "updatedAt": "2026-10-25T14:00:00+08:00",
+      "confirmationBasis": "source_post",
+      "url": "https://example.invalid/events/fixture-reset-1025"
+    }
+  ],
+  "timezone": "Asia/Shanghai",
+  "today": "2026-12-01",
+  "historyFrom": "2026-10-01T00:00:00+08:00",
+  "count": 9,
+  "activities": []
+}

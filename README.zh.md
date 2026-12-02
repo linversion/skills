@@ -49,11 +49,13 @@ npx skills update app-reviews
 
 #### When will Tibo reset
 
-每小时检查 AIHot 的 Codex 重置动态，发现新事件或已有事件状态更新时，通过来源名为 **When will Tibo reset** 的 macOS 原生通知提醒；也可选择转发到飞书、钉钉或企业微信。首次配置会引导选择中文或英文，以及是否启用 webhook。
+每小时检查 AIHot 的 Codex 重置动态，发现新事件或已有事件状态更新时，通过来源名为 **When will Tibo reset** 的 macOS 原生通知提醒；也可选择转发到飞书、钉钉或企业微信。首次配置会询问通知语言、webhook 和可选的日历同步。
 
 - macOS 11+ 和 Python 3；通用版通知辅助 App 已随技能分发，无需安装 Xcode 或 Command Line Tools。首次启动可能需要按 Gatekeeper 提示手动放行并授予通知权限。
 - 通知支持持久样式和声音提醒，需在 macOS「系统设置 → 通知」中启用。
 - 点击新版通知可用默认浏览器打开对应的来源帖子；升级前已送达的旧通知不支持跳转。
+- 可选择将有明确或预计日期的未来预告同步到 macOS 专用日历；日历同步默认关闭，不会自动补录历史事件。
+- 支持查看监控健康状态、接收故障与恢复提醒，并重试待发送通知和待同步的日历事件。
 - 技能：[`skills/productivity/when-will-tibo-reset`](skills/productivity/when-will-tibo-reset/)
 
 **通知效果**

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -19,6 +20,8 @@ DEFAULT_URL = "https://aihot.news/api/v1/codex-resets/recent"
 DEFAULT_USER_AGENT = "aihot-api/2.0.0"
 ACTOR_USER_AGENT_PREFIX = DEFAULT_USER_AGENT + " aihot-actor/"
 DEFAULT_INTERVAL = 3600
+MIN_INTERVAL_SECONDS = 600
+DEFAULT_CALENDAR_NAME = "Codex 重置"
 
 
 def data_dir():
@@ -76,6 +79,15 @@ def write_config(config):
     atomic_write(config_path(), payload, 0o600)
 
 
+def is_retired_aihot_url(value):
+    try:
+        parsed = urllib.parse.urlsplit(str(value or ""))
+    except ValueError:
+        return False
+    return (parsed.hostname in ("aihot.news", "aihot.virxact.com") and
+            (parsed.path == "/api/public" or parsed.path.startswith("/api/public/")))
+
+
 def default_config(existing=None):
     existing = existing or {}
     actor_id = str(existing.get("actor_id") or "").strip()
@@ -93,6 +105,7 @@ def default_config(existing=None):
         actor_id = str(uuid.uuid4())
         user_agent = ACTOR_USER_AGENT_PREFIX + actor_id
 
+    calendar = existing.get("calendar") if isinstance(existing.get("calendar"), dict) else {}
     return {
         "schema_version": 1,
         "language": str(existing.get("language", "zh")),
@@ -103,6 +116,11 @@ def default_config(existing=None):
         "notifier_app": existing.get("notifier_app", str(notifier_app_path())),
         "notifications": {
             "macos": bool(existing.get("notifications", {}).get("macos", True)),
+        },
+        "calendar": {
+            "enabled": bool(calendar.get("enabled", False)),
+            "name": str(calendar.get("name") or DEFAULT_CALENDAR_NAME),
+            "instance_id": str(calendar.get("instance_id") or ""),
         },
         "webhooks": {
             "feishu": str(existing.get("webhooks", {}).get("feishu", "")),
@@ -196,15 +214,22 @@ def write_plist(interval_seconds):
     atomic_write(launch_agent_path(), plistlib.dumps(plist, sort_keys=True), 0o644)
 
 
-def copy_runtime():
-    source = Path(__file__).with_name("monitor.py")
+def copy_runtime_scripts():
     destination = runtime_script_path()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if not (destination.is_symlink() and destination.resolve() == source.resolve()):
-        if destination.is_symlink():
-            destination.unlink()
-        shutil.copy2(source, destination)
-        os.chmod(destination, 0o700)
+    # Install the dependency first so a concurrently started monitor can import it.
+    for name in ("calendar_sync.py", "monitor.py"):
+        source = Path(__file__).with_name(name)
+        target = destination.with_name(name)
+        if target.is_symlink() and target.resolve() == source.resolve():
+            continue
+        if target.is_symlink():
+            target.unlink()
+        atomic_write(target, source.read_bytes(), 0o700)
+
+
+def copy_runtime():
+    copy_runtime_scripts()
     install_bundled_notifier_app()
 
 
@@ -280,13 +305,29 @@ def redact_status(config):
         isinstance(last_delivery.get(channel), dict) and last_delivery[channel].get("status") == "failed"
         for channel in enabled_channels
     )
+    calendar_config = config.get("calendar", {})
+    calendar_state = state.get("calendar", {})
+    if not isinstance(calendar_state, dict):
+        calendar_state = {}
+        state_error = True
+    calendar_pending = calendar_state.get("pending", {})
+    if not isinstance(calendar_pending, dict):
+        calendar_pending = {}
+        state_error = True
+    calendar_enabled = bool(calendar_config.get("enabled"))
+    calendar_problem = calendar_enabled and (
+        not calendar_state.get("initialized")
+        or not calendar_state.get("calendar_uid")
+        or bool(calendar_pending)
+        or bool(calendar_state.get("last_error"))
+    )
     if not installed:
         status = "not_installed"
     elif not loaded:
         status = "not_loaded"
     elif state_error:
         status = "error"
-    elif health.get("consecutive_failures", 0) or queue or delivery_failed or not enabled_channels:
+    elif health.get("consecutive_failures", 0) or queue or delivery_failed or not enabled_channels or calendar_problem:
         status = "degraded"
     elif elapsed is None:
         status = "unknown"
@@ -326,6 +367,16 @@ def redact_status(config):
         "pending_notification_count": len(queue),
         "pending_by_channel": pending_by_channel,
         "last_delivery": last_delivery,
+        "calendar": {
+            "enabled": calendar_enabled,
+            "name": calendar_config.get("name", DEFAULT_CALENDAR_NAME),
+            "initialized": bool(calendar_state.get("initialized")),
+            "ready": bool(calendar_state.get("calendar_uid")),
+            "managed_event_count": len(calendar_state.get("events", {})) if isinstance(calendar_state.get("events"), dict) else 0,
+            "pending_count": len(calendar_pending),
+            "last_error": calendar_state.get("last_error"),
+            "last_success_at": calendar_state.get("last_success_at"),
+        },
         "state_read_error": state_error,
         "known_event_count": len(state.get("events", {})) if isinstance(state.get("events"), dict) else 0,
         "data_directory": str(data_dir()),
@@ -345,7 +396,10 @@ def command_install(args):
     config = default_config(load_config())
     if args.language:
         config["language"] = args.language
-    config["url"] = args.url
+    if args.url is not None:
+        config["url"] = args.url
+    elif is_retired_aihot_url(config.get("url")):
+        config["url"] = DEFAULT_URL
     if args.user_agent:
         config["user_agent"] = args.user_agent.strip()
         config["actor_id"] = ""
@@ -356,8 +410,18 @@ def command_install(args):
     copy_runtime()
     baseline_result = run_monitor()
     if baseline_result != 0:
-        print("Baseline request failed; LaunchAgent was not changed.", file=sys.stderr)
+        if baseline_result == 2:
+            print("Initial check left notification or calendar work pending; "
+                  "LaunchAgent was not changed. Run manage.py status for details.", file=sys.stderr)
+        else:
+            print("Baseline request failed; LaunchAgent was not changed.", file=sys.stderr)
         return baseline_result
+
+    initial_status = redact_status(config)
+    if not initial_status["baseline_initialized"] or initial_status["consecutive_failures"]:
+        print("Initial API check is still incomplete or failing; LaunchAgent was not changed. "
+              "Run manage.py status and retry after the polling interval.", file=sys.stderr)
+        return 2
 
     if is_loaded():
         launchctl("bootout", launch_target(), check=False)
@@ -378,7 +442,15 @@ def command_configure(args):
         config["notifications"]["macos"] = True
     if args.disable_macos:
         config["notifications"]["macos"] = False
+    if args.enable_calendar:
+        config["calendar"]["enabled"] = True
+        if not config["calendar"]["instance_id"]:
+            config["calendar"]["instance_id"] = str(uuid.uuid4())
+    if args.disable_calendar:
+        config["calendar"]["enabled"] = False
     apply_webhook_options(config, args)
+    if args.enable_calendar and runtime_script_path().exists():
+        copy_runtime_scripts()
     write_config(config)
     print(json.dumps(redact_status(config), ensure_ascii=False, indent=2, sort_keys=True))
     return 0
@@ -446,7 +518,7 @@ def parse_args(argv):
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     install = subparsers.add_parser("install", help="initialize and load the hourly LaunchAgent")
-    install.add_argument("--url", default=DEFAULT_URL)
+    install.add_argument("--url", help="override the saved feed URL")
     install.add_argument("--user-agent", help="override the default per-install API user agent")
     install.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
     install.add_argument("--language", choices=("zh", "en"), help="notification language")
@@ -459,6 +531,9 @@ def parse_args(argv):
     macos_group = configure.add_mutually_exclusive_group()
     macos_group.add_argument("--enable-macos", action="store_true")
     macos_group.add_argument("--disable-macos", action="store_true")
+    calendar_group = configure.add_mutually_exclusive_group()
+    calendar_group.add_argument("--enable-calendar", action="store_true", help="sync upcoming resets to a dedicated Calendar calendar")
+    calendar_group.add_argument("--disable-calendar", action="store_true", help="stop calendar sync while preserving events")
     add_webhook_arguments(configure)
     configure.set_defaults(handler=command_configure)
 
@@ -479,8 +554,8 @@ def parse_args(argv):
 
 def main(argv=None):
     args = parse_args(argv or sys.argv[1:])
-    if getattr(args, "interval", DEFAULT_INTERVAL) < 60:
-        print("Interval must be at least 60 seconds.", file=sys.stderr)
+    if getattr(args, "interval", DEFAULT_INTERVAL) < MIN_INTERVAL_SECONDS:
+        print("Interval must be at least 600 seconds.", file=sys.stderr)
         return 2
     return args.handler(args)
 

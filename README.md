@@ -49,11 +49,13 @@ npx skills update app-reviews
 
 #### When will Tibo reset
 
-Checks AIHot's Codex reset updates every hour and sends a native macOS notification when a new event appears or an existing event changes status. You can also forward updates to Feishu, DingTalk, or WeCom. First-time setup asks whether you prefer Chinese or English and whether to enable webhooks.
+Checks AIHot's Codex reset updates every hour and sends a native macOS notification when a new event appears or an existing event changes status. You can also forward updates to Feishu, DingTalk, or WeCom. First-time setup asks about your language, webhooks, and optional Calendar synchronization.
 
 - Requires macOS 11+ and Python 3. The universal notification helper app is bundled with the skill, so Xcode and Command Line Tools are not required. On first launch, macOS may ask you to approve the app in Gatekeeper and grant notification permission.
 - Notifications support persistent alerts and sound. Enable both in macOS System Settings → Notifications.
 - Click a new notification to open its source post in your default browser. Notifications delivered before this update do not support this action.
+- Optionally sync upcoming announcements with specified or estimated dates to a dedicated macOS calendar. Calendar sync is off by default and does not automatically import past events.
+- Check monitor health, receive failure and recovery alerts, and retry pending notifications and Calendar updates.
 - Skill: [`skills/productivity/when-will-tibo-reset`](skills/productivity/when-will-tibo-reset/)
 
 **Notification preview**

@@ -32,6 +32,13 @@ class FeedHandler(BaseHTTPRequestHandler):
 
 
 class MonitorTests(unittest.TestCase):
+    def test_latest_post_compares_timestamps_across_timezones(self):
+        item = {"posts": [
+            {"publishedAt": "2026-12-02T15:00:00+08:00", "url": "https://example.invalid/older"},
+            {"publishedAt": "2026-12-02T08:00:00Z", "url": "https://example.invalid/newer"},
+        ]}
+        self.assertEqual(monitor.event_source_url(item), "https://example.invalid/newer")
+
     def setUp(self):
         FeedHandler.payload = {"schemaVersion": 1, "checkedAt": "2026-09-23T00:00:00Z", "events": []}
         FeedHandler.user_agents = []

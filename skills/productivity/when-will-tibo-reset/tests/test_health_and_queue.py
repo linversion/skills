@@ -188,6 +188,103 @@ class HealthAndQueueTests(unittest.TestCase):
         self.assertEqual(self.state()["health"]["last_attempt_at"], "old")
         self.assertEqual(self.state()["pending_notifications"], [])
 
+    def test_recent_poll_respects_a_history_request_without_advancing_recent_state(self):
+        self.config["url"] = "https://aihot.news/api/v1/codex-resets/recent"
+        self.write_config()
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        self.write_state({
+            "initialized": True, "events": {}, "last_checked_at": "2026-01-01T00:00:00+00:00",
+            "last_history_attempt_at": now, "etag_url": self.config["url"], "etag": '"recent-tag"',
+        })
+        with patch.object(monitor, "fetch_feed") as fetch:
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+        fetch.assert_not_called()
+        self.assertEqual(self.state()["last_checked_at"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual(self.state()["etag"], '"recent-tag"')
+
+    def test_failed_aihot_request_still_observes_the_minimum_interval(self):
+        self.config["url"] = "https://aihot.news/api/v1/codex-resets/recent"
+        self.write_config()
+        self.write_state({"initialized": False, "events": {}})
+
+        def fail_request(*_args, **_kwargs):
+            raise urllib.error.HTTPError(self.config["url"], 406, "fixture", None, None)
+
+        with patch.object(monitor, "fetch_feed", side_effect=fail_request) as fetch:
+            self.assertEqual(monitor.run_check(self.config_path), 1)
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+            self.assertEqual(fetch.call_count, 1)
+            state = self.state()
+            self.assertEqual(state["health"]["consecutive_failures"], 1)
+            self.assertEqual(state["last_attempt_url"], self.config["url"])
+            state["health"]["last_attempt_at"] = (
+                dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=601)
+            ).isoformat()
+            state["last_aihot_attempt_at"] = state["health"]["last_attempt_at"]
+            self.write_state(state)
+            self.assertEqual(monitor.run_check(self.config_path), 1)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(self.state()["health"]["consecutive_failures"], 2)
+
+    def test_retired_aihot_endpoint_reports_migration_without_network_request(self):
+        self.config["url"] = "https://aihot.news/api/public/codex-resets"
+        self.write_config()
+        original = {"event-1": {"status": "confirmed"}}
+        self.write_state({"initialized": True, "events": original,
+                          "etag_url": self.config["url"], "etag": '"old"'})
+        with patch.object(monitor.urllib.request, "urlopen") as request:
+            self.assertEqual(monitor.run_check(self.config_path), 1)
+        request.assert_not_called()
+        state = self.state()
+        self.assertEqual(state["events"], original)
+        self.assertEqual(state["health"]["last_error"]["kind"], "retired_api")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("manage.py install", self.calls[0][2])
+
+    def test_switching_aihot_urls_still_respects_request_interval_and_etag_scope(self):
+        self.config["url"] = "https://aihot.news/api/v1/codex-resets"
+        self.write_config()
+        self.write_state({"initialized": True, "events": {}})
+        with patch.object(monitor, "fetch_feed", side_effect=[
+            ({"events": []}, '"full"'), ({"events": []}, '"recent"')
+        ]) as fetch:
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+            self.config["url"] = "https://aihot.news/api/v1/codex-resets/recent"
+            self.write_config()
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+            self.assertEqual(fetch.call_count, 1)
+            state = self.state()
+            past = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=601)).isoformat()
+            state["last_checked_at"] = past
+            state["health"]["last_attempt_at"] = past
+            state["last_aihot_attempt_at"] = past
+            self.write_state(state)
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertIsNone(fetch.call_args_list[1].args[1])
+
+    def test_custom_url_does_not_erase_recent_aihot_request_limit(self):
+        official = "https://aihot.news/api/v1/codex-resets/recent"
+        custom = "https://example.invalid/feed"
+        self.config["url"] = official
+        self.write_config()
+        self.write_state({"initialized": True, "events": {}})
+        failure = urllib.error.HTTPError(official, 406, "fixture", None, None)
+        with patch.object(monitor, "fetch_feed", side_effect=[failure, ({"events": []}, '"custom"')]) as fetch:
+            self.assertEqual(monitor.run_check(self.config_path), 1)
+            # Emulate an upgrade from a state created before the dedicated field existed.
+            legacy = self.state()
+            legacy.pop("last_aihot_attempt_at")
+            self.write_state(legacy)
+            self.config["url"] = custom
+            self.write_config()
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+            self.assertTrue(self.state().get("last_aihot_attempt_at"))
+            self.config["url"] = official
+            self.write_config()
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+            self.assertEqual(fetch.call_count, 2)
+
     def test_undelivered_failure_alert_is_discarded_when_api_recovers(self):
         self.failed_channels.add("macos")
         self.server.responses = [{"status": 406}, {"payload": {"events": []}}]
