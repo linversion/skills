@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 - 2026-12-02
+
+### Features
+
+- Optionally synchronize upcoming reset announcements with specified or estimated dates to a dedicated macOS calendar, preserving user-added notes when events change.
+- Report monitor health, send failure and recovery alerts, and retry pending notifications and calendar updates.
+- Open the matching source post when a new macOS notification is clicked.
+
+### Fixes
+
+- Migrate AIHot polling to the current v1 recent endpoint, preserving history, respecting request intervals and retry deadlines, and keeping custom endpoints unless explicitly changed.
+- Avoid notifications for metadata-only changes, retain configured notifier paths and runtime symlinks, and select the latest source correctly across time zones.
+- Report calendar permission failures and incomplete initial checks without falsely claiming that the API baseline failed or installation succeeded.
+
+### Documentation and tests
+
+- Expand first-time setup guidance and the evaluation suite to 17 scenarios covering installation, monitoring, notifications, and calendar synchronization.
+
 ## 0.3.0 - 2026-09-23
 
 ### Features
