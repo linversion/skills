@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 - 2026-12-23
+
+### Fixes
+
+- Synchronize confirmed reset events that have no prior calendar announcement when a usable date is available. Distinguish occurrence, confirmation, and record update dates.
+- Replan the current feed once after upgrading calendar synchronization so previously skipped events can be picked up when still present in the feed.
+
 ## 0.4.0 - 2026-12-02
 
 ### Features
