@@ -69,6 +69,31 @@ class CalendarPlanTests(unittest.TestCase):
         self.assertIsNone(calendar.build_event_spec(event(schedule={"from": "2026-11-01"}), today=TODAY))
         self.assertIsNone(calendar.build_event_spec(event(status="confirmed"), today=TODAY))
 
+    def test_new_confirmed_event_prefers_actual_occurrence(self):
+        item = event(status="confirmed", occurredOn="2026-12-15",
+                     confirmedAt="2026-12-16T00:00:00+08:00")
+        state = {"events": {}, "pending": {}}
+        calendar.plan_feed(state, {"events": [item]}, today=TODAY)
+        spec = state["pending"][item["id"]]
+        self.assertEqual((spec["start_date"], spec["date_source"]), ("2026-12-15", "occurrence"))
+        self.assertEqual(spec["title"], "Codex · 已确认 · 额度重置")
+
+    def test_new_confirmed_event_marks_fallback_dates_and_is_idempotent(self):
+        for field, value, expected_day, source, label in (
+            ("confirmedAt", "2026-12-14T17:00:00Z", "2026-12-15", "confirmation_post", "确认日期"),
+            ("updatedAt", "2026-12-15T08:25:05+08:00", "2026-12-15", "record_update", "记录更新日期"),
+        ):
+            with self.subTest(field=field):
+                item = event(status="confirmed", schedule=None, **{field: value})
+                state = {"events": {}, "pending": {}}
+                calendar.plan_feed(state, {"events": [item]}, today=TODAY)
+                spec = state["pending"].pop(item["id"])
+                self.assertEqual((spec["start_date"], spec["date_source"]), (expected_day, source))
+                self.assertIn(label, spec["title"])
+                state["events"][item["id"]] = {"spec": spec}
+                calendar.plan_feed(state, {"events": [item]}, today=TODAY)
+                self.assertEqual(state["pending"], {})
+
     def test_history_estimate_matches_inferred_card_and_stays_stable(self):
         item = event(type="reset_credit", schedule=None, estimate={
             "from": "2026-11-25T08:30:00+08:00", "through": "2026-11-25T13:30:00+08:00"
@@ -89,7 +114,7 @@ class CalendarPlanTests(unittest.TestCase):
         spec = calendar.build_history_event_spec(item, dt.date(2026, 11, 25), TODAY, "通知正文")
         self.assertEqual(spec["start_date"], "2026-11-26")
         self.assertEqual(spec["date_source"], "confirmation_post")
-        self.assertEqual(spec["title"], "Codex · 已确认 · 发重置卡")
+        self.assertEqual(spec["title"], "Codex · 已确认 · 发重置卡（确认日期）")
         self.assertEqual(spec["notes"], "通知正文")
         state = {"events": {item["id"]: {"spec": spec}}, "pending": {}}
         calendar.plan_feed(state, {"events": [item]}, today=TODAY)

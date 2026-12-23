@@ -947,7 +947,8 @@ def run_locked_check(config, state, state_path):
     settings = config.get("calendar", {})
     calendar_enabled = isinstance(settings, dict) and settings.get("enabled")
     calendar = state.get("calendar", {})
-    if calendar_enabled and (not isinstance(calendar, dict) or not calendar.get("initialized") or calendar.get("plan_error")):
+    if calendar_enabled and (not isinstance(calendar, dict) or not calendar.get("initialized") or calendar.get("plan_error")
+                             or calendar.get("plan_version", 0) < load_calendar_module().PLAN_VERSION):
         request_etag = None
     attempt_at = utc_now()
     if is_aihot_url(config.get("url")):

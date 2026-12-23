@@ -8,6 +8,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 CALENDAR_NAME = "Codex 重置"
+PLAN_VERSION = 2
 
 # Values are passed as argv, so API content is never evaluated as AppleScript.
 APPLE_SCRIPT = r'''
@@ -188,8 +189,6 @@ def build_event_spec(event, previous=None, today=None, notification_notes=None):
     status = event.get("status")
     if status not in ("announced", "confirmed"):
         raise ValueError("Unsupported reset event status")
-    if status == "confirmed" and previous is None:
-        return None
     if event.get("type") not in ("direct_reset", "reset_credit"):
         raise ValueError("Unsupported reset event type")
     if event.get("estimate") is not None and not isinstance(event["estimate"], dict):
@@ -202,6 +201,18 @@ def build_event_spec(event, previous=None, today=None, notification_notes=None):
 
     selected = None
     date_source = None
+    if status == "confirmed" and previous is None:
+        # An already-confirmed event may arrive without a prior announcement.
+        # updatedAt is only a record date, never proof of the actual reset time.
+        for field, source in (("occurredOn", "occurrence"),
+                              ("confirmedAt", "confirmation_post"),
+                              ("updatedAt", "record_update")):
+            day = beijing_day(event.get(field))
+            if day:
+                selected, date_source = (day, day), source
+                break
+        if selected is None:
+            return None
     if status == "announced":
         if source_window and source_window[1] >= today:
             selected, date_source = source_window, "source"
@@ -235,6 +246,10 @@ def build_event_spec(event, previous=None, today=None, notification_notes=None):
         date_source == "source" and presentation.get("timeInferred") is True
     )):
         label += "（预计）"
+    if date_source == "confirmation_post":
+        label += "（确认日期）"
+    elif date_source == "record_update":
+        label += "（记录更新日期）"
     title = "Codex · {} · {}".format(prefix, label)
     previous = previous or {}
     url = source_link(event)
@@ -346,6 +361,7 @@ def plan_feed(calendar_state, feed, today=None, notes_by_event=None, default_not
             else:
                 pending.pop(event_id, None)
     calendar_state["initialized"] = True
+    calendar_state["plan_version"] = PLAN_VERSION
 
 
 def marker(instance_id, event_id):
