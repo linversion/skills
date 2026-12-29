@@ -142,9 +142,13 @@ def fetch_feed(config, etag=None):
         raise InvalidFeedError("API response must contain an events array")
     if "schemaVersion" in payload and payload["schemaVersion"] != 1:
         raise InvalidFeedError("Unsupported API schema version")
+    seen_ids = set()
     for event in payload["events"]:
         if not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"]:
             raise InvalidFeedError("Every event must contain a non-empty string id")
+        if event["id"] in seen_ids:
+            raise InvalidFeedError("Duplicate reset event id")
+        seen_ids.add(event["id"])
         if not isinstance(event.get("status"), str) or not event["status"]:
             raise InvalidFeedError("Every event must contain a non-empty status")
         posts = event.get("posts")
@@ -198,45 +202,149 @@ def post_key(post):
     return str(post.get("id") or post.get("publishedAt") or "").strip()
 
 
+def presentation_of(event):
+    value = event.get("presentation")
+    return value if isinstance(value, dict) else {}
+
+
+def receipt_of(event):
+    value = presentation_of(event).get("receipt")
+    return value if isinstance(value, dict) else {}
+
+
+def event_phase(event):
+    presentation = presentation_of(event)
+    if presentation.get("phase"):
+        return presentation["phase"]
+    if event.get("status") == "confirmed":
+        return "received" if event.get("confirmationBasis") == "receipt_review" else "completed"
+    legacy = presentation.get("status")
+    if legacy in ("expired_unconfirmed", "likely_completed"):
+        return "unverified"
+    return "in_progress" if legacy == "in_progress" else "announced"
+
+
+def normalized_time(value):
+    parsed = parsed_utc_datetime(value)
+    return parsed.isoformat() if parsed else str(value or "").strip()
+
+
+def schedule_window(schedule):
+    schedule = schedule if isinstance(schedule, dict) else {}
+    return [normalized_time(schedule.get(field)) for field in ("from", "through")]
+
+
+def observed_minutes(receipt):
+    observed = receipt.get("observed")
+    if not isinstance(observed, dict):
+        return []
+    times = [parsed_utc_datetime(observed.get(key)) for key in ("from", "through")]
+    return list(dict.fromkeys(t.astimezone(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+                              for t in times if t))
+
+
 def event_record(event):
-    schedule = event.get("schedule")
-    if not isinstance(schedule, dict):
-        schedule = {}
+    presentation = presentation_of(event)
+    receipt = receipt_of(event)
     return {
         "title": str(event.get("title") or event.get("label") or "未命名动态"),
         "status": str(event.get("status") or ""),
         "updated_at": str(event.get("updatedAt") or event.get("createdAt") or ""),
         "post_keys": sorted(set(filter(None, map(post_key, event.get("posts") or [])))),
-        "schedule_window": [str(schedule.get(field) or "").strip() for field in ("from", "through")],
+        "schedule_window": schedule_window(event.get("schedule")),
+        "evidence": {
+            "phase": event_phase(event),
+            "started": bool(presentation.get("startedAt")),
+            "receipt": bool(receipt),
+            "observed": observed_minutes(receipt),
+            "day": event.get("occurredOn") or receipt.get("day"),
+            "form": "unspecified" if presentation.get("formUnclear") else event.get("type"),
+        },
     }
 
 
-def find_changes(events, previous_records):
+def event_time(event):
+    # An edit, translation or later verification of old evidence is not a
+    # new rollout. Use dated evidence and posts, not updatedAt/verifiedAt.
+    presentation = presentation_of(event)
+    values = [event.get("occurredOn"), event.get("confirmedAt"), receipt_of(event).get("day"),
+              presentation.get("startedAt"), presentation.get("reportedAt")]
+    observed = receipt_of(event).get("observed")
+    if isinstance(observed, dict):
+        values.extend([observed.get("from"), observed.get("through")])
+    values.extend(post.get("publishedAt") for post in event.get("posts") or [])
+    times = [value for value in map(parsed_utc_datetime, values) if value]
+    return max(times) if times else parsed_utc_datetime(event.get("createdAt"))
+
+
+def in_notification_window(event, start):
+    if not start:
+        return True
+    latest = event_time(event)
+    if latest and latest >= start:
+        return True
+    if event_phase(event) == "announced" and not presentation_of(event).get("expired"):
+        window = schedule_window(event.get("schedule"))
+        if not any(window):
+            window = schedule_window(event.get("estimate"))
+        end = parsed_utc_datetime(window[1] or window[0])
+        if end:
+            return end >= start
+    return False
+
+
+def find_changes(events, previous_records, history_from=None, activities=None):
+    start = parsed_utc_datetime(history_from)
     changes = []
     merged_records = dict(previous_records)
     for event in events:
         event_id = event["id"]
         current = event_record(event)
         previous = previous_records.get(event_id)
-        if previous is None:
-            changes.append({"kind": "new", "event": event, "previous": None})
-        elif isinstance(previous, dict):
-            # Older records only know the status. Learn the other fields on
-            # their first successful fetch while still reporting status changes.
+        kind = "new" if previous is None else None
+        if isinstance(previous, dict):
+            # Learn fields missing in older baselines silently. Normalize both
+            # sides so the first migration cannot replay equivalent timestamps.
             known_posts = set(previous.get("post_keys", []))
+            added = set(current["post_keys"]) - known_posts
+            new_post = any(
+                post_key(post) in added and (not start or (parsed_utc_datetime(post.get("publishedAt")) or start) >= start)
+                for post in event.get("posts") or []
+            )
             if (
                 current["status"] != previous.get("status", "")
-                or ("post_keys" in previous and set(current["post_keys"]) - known_posts)
-                or ("schedule_window" in previous and current["schedule_window"] != previous["schedule_window"])
+                or ("post_keys" in previous and new_post)
+                or ("schedule_window" in previous and current["schedule_window"] !=
+                    [normalized_time(value) for value in previous["schedule_window"]])
+                or ("evidence" in previous and current["evidence"] != previous["evidence"])
             ):
-                changes.append({"kind": "updated", "event": event, "previous": previous})
+                kind = "updated"
             current["post_keys"] = sorted(known_posts.union(current["post_keys"]))
         merged_records[event_id] = current
-    changes.sort(
-        key=lambda item: str(
-            item["event"].get("updatedAt") or item["event"].get("createdAt") or ""
-        )
-    )
+        if kind and in_notification_window(event, start):
+            round_id = presentation_of(event).get("roundId")
+            if kind == "new" and round_id and round_id != event_id:
+                kind = "followup"
+            changes.append({"kind": kind, "event": event, "previous": previous})
+    # A disappearing event may simply have aged out. Only an explicit
+    # withdrawal of a known, now absent event can cancel its pending alert.
+    active_ids = {event["id"] for event in events}
+    for activity in (activities if isinstance(activities, list) else []):
+        if (not isinstance(activity, dict) or activity.get("action") != "withdraw"
+                or not activity.get("statusChanged") or not isinstance(activity.get("eventIds"), list)):
+            continue
+        for event_id in activity["eventIds"]:
+            if not isinstance(event_id, str) or event_id in active_ids:
+                continue
+            previous = merged_records.get(event_id)
+            if not isinstance(previous, dict) or previous.get("status") == "withdrawn":
+                continue
+            merged_records[event_id] = dict(previous, status="withdrawn")
+            event = {"id": event_id, "status": "withdrawn", "posts": [activity]}
+            if in_notification_window(event, start):
+                changes.append({"kind": "updated", "event": event, "previous": previous})
+    earliest = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    changes.sort(key=lambda item: event_time(item["event"]) or earliest)
     return changes, merged_records
 
 
@@ -244,7 +352,90 @@ def normalize_language(language):
     return "en" if str(language or "zh").strip().lower() in ("en", "english") else "zh"
 
 
+def evidence_title(event, language):
+    """Keep the rollout stage separate from the coarse API status."""
+    if event.get("status") == "withdrawn":
+        return "Reset notice withdrawn" if language == "en" else "重置动态已撤回"
+    p = presentation_of(event)
+    phase = event_phase(event)
+    receipt = receipt_of(event)
+    if not (p.get("phase") or receipt or p.get("formUnclear") or event.get("confirmationBasis") or event.get("occurredOn")
+            or p.get("startedAt") or p.get("status") in ("in_progress", "expired_unconfirmed", "likely_completed")):
+        return ""
+    english = language == "en"
+    if p.get("formUnclear"):
+        subject = "Reset (method unspecified)" if english else "重置（方式未说明）"
+    elif event.get("type") == "reset_credit":
+        subject = "Reset credit" if english else "重置卡"
+    else:
+        subject = "Codex reset" if english else "额度重置"
+    if phase == "completed":
+        state = "rollout complete" if english else "已完成"
+        if not english and event.get("type") == "reset_credit" and not p.get("formUnclear"):
+            state = "已发放"
+    elif phase == "mostly":
+        state = "mostly rolled out" if english else "大部分已下发"
+    elif phase == "received" or receipt or event.get("occurredOn"):
+        state = "confirmed for some accounts" if english else "已核实部分账户到账"
+    elif phase == "in_progress":
+        if p.get("startedAt"):
+            state = "rollout started" if english else "已开始下发"
+        else:
+            state = "progress update, receipt unverified" if english else "进展更新，到账未核实"
+    elif phase == "unverified" or p.get("expired"):
+        state = "receipt unverified" if english else "到账未核实"
+    elif phase == "announced":
+        state = "announced" if english else "预告"
+    else:
+        return ""
+    return subject + (" · " if english else "") + state
+
+
+def evidence_line(event, language):
+    p = presentation_of(event)
+    receipt = receipt_of(event)
+    phase = event_phase(event)
+    english = language == "en"
+    day = event.get("occurredOn") or receipt.get("day")
+    times = observed_minutes(receipt)
+    if times:
+        value = times[0]
+        if len(times) > 1:
+            value += "–" + (times[-1][11:] if times[0][:10] == times[-1][:10] else times[-1])
+        if receipt.get("automatic"):
+            label = "AIHOT observation (Beijing): " if english else "AIHOT 实测到账（北京时间）："
+        else:
+            label = "Observed on some accounts (Beijing): " if english else "部分账户到账（北京时间）："
+        return label + value
+    if day:
+        label = "Receipt date (Beijing): " if english else "到账日期（北京时间）："
+        if phase == "mostly":
+            label = "Partial receipt (Beijing): " if english else "部分账户到账（北京时间）："
+        return label + str(day)
+    if phase == "announced" and not p.get("expired") and not p.get("startedAt") and not receipt:
+        schedule = event.get("schedule") or event.get("estimate")
+        return schedule_text(schedule, language)
+    return ""
+
+
+def notification_post(event):
+    p = presentation_of(event)
+    if p.get("status") == "in_progress" or event_phase(event) in ("in_progress", "mostly"):
+        reference = p.get("reportedAt") or p.get("startedAt")
+    else:
+        reference = event.get("confirmedAt") or p.get("startedAt")
+    timestamp = parsed_utc_datetime(reference)
+    if timestamp:
+        for post in event.get("posts") or []:
+            if parsed_utc_datetime(post.get("publishedAt")) == timestamp:
+                return post
+    return latest_post(event)
+
+
 def display_event_title(event, language="zh"):
+    title = evidence_title(event, language)
+    if title:
+        return title
     if normalize_language(language) == "zh":
         return str(event.get("title") or event.get("label") or "未命名动态")
 
@@ -280,7 +471,15 @@ def latest_post(event):
 
 
 def event_source_url(event):
-    return str(latest_post(event).get("url") or event.get("url") or "").strip()
+    for url in (notification_post(event).get("url"), event.get("url")):
+        value = str(url or "").strip()
+        try:
+            parsed = urllib.parse.urlsplit(value)
+        except ValueError:
+            continue
+        if parsed.scheme in ("https", "http") and parsed.hostname:
+            return value
+    return ""
 
 
 def format_local_datetime(value):
@@ -316,7 +515,12 @@ def schedule_text(schedule, language):
     if not isinstance(schedule, dict):
         return ""
     if normalize_language(language) == "zh":
-        return str(schedule.get("label") or "").strip()
+        label = str(schedule.get("label") or "").strip()
+        if label:
+            return label
+        times = [str(schedule.get(k) or "").strip() for k in ("from", "through")]
+        value = " 至 ".join(dict.fromkeys(filter(None, times)))
+        return "预计时间：" + value if value else ""
     start = str(schedule.get("from") or "").strip()
     end = str(schedule.get("through") or "").strip()
     if not start and not end:
@@ -333,6 +537,11 @@ def change_line(change, language="zh"):
     english = normalize_language(language) == "en"
     kind = change["kind"]
     prefix = None if kind == "current" else (("New" if kind == "new" else "Updated") if english else ("新增" if kind == "new" else "更新"))
+    if kind == "followup":
+        prefix = "Follow-up" if english else "同轮补充"
+    title = evidence_title(event, language)
+    if title:
+        return "[{}] {}".format(prefix, title) if prefix else title
     title = display_event_title(event, language)
     status = str(event.get("status") or "")
     previous = change.get("previous")
@@ -349,12 +558,16 @@ def change_line(change, language="zh"):
 
 def build_messages(changes, language="zh"):
     language = normalize_language(language)
-    lines = [change_line(change, language) for change in changes]
+    lines = []
+    for change in changes:
+        line = change_line(change, language)
+        detail = evidence_line(change["event"], language)
+        lines.append(line + (" · " + detail if detail else ""))
     shown_event_count = min(len(lines), 4 if language == "en" else 5)
-    shown = lines[:shown_event_count]
+    shown = lines[-shown_event_count:]
     if changes:
         latest_event = changes[-1]["event"]
-        post = latest_post(latest_event)
+        post = notification_post(latest_event)
         excerpt = post_text(post, language)
         if excerpt:
             shown.append(excerpt[:180])
@@ -376,14 +589,10 @@ def build_messages(changes, language="zh"):
         if language == "en"
         else ["AIHot 检测到 {} 条 Codex 重置动态：".format(len(changes))]
     )
-    for change in changes[:10]:
+    for line, change in zip(lines[-10:], changes[-10:]):
         event = change["event"]
-        detailed.append(change_line(change, language))
-        schedule = event.get("schedule") if isinstance(event.get("schedule"), dict) else {}
-        schedule_label = schedule_text(schedule, language)
-        if schedule_label:
-            detailed.append(schedule_label)
-        post = latest_post(event)
+        detailed.append(line)
+        post = notification_post(event)
         excerpt = post_text(post, language)
         if excerpt:
             detailed.append(excerpt)
@@ -460,14 +669,15 @@ def post_json(url, payload, timeout):
         response_body = response.read().decode("utf-8", errors="replace")
         if response.status < 200 or response.status >= 300:
             raise RuntimeError("webhook returned HTTP {}".format(response.status))
-    if response_body:
-        try:
-            result = json.loads(response_body)
-        except json.JSONDecodeError:
-            return
-        error_code = result.get("code", result.get("errcode", result.get("StatusCode", 0)))
-        if error_code not in (None, 0, "0"):
-            raise RuntimeError("webhook rejected message with code {}".format(error_code))
+    try:
+        result = json.loads(response_body)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Invalid webhook acknowledgement") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError("Invalid webhook acknowledgement")
+    error_code = result.get("code", result.get("errcode", result.get("StatusCode")))
+    if isinstance(error_code, bool) or error_code not in (0, "0"):
+        raise RuntimeError("Webhook did not acknowledge the message")
 
 
 def webhook_payload(config, channel, title, body):
@@ -736,8 +946,7 @@ def record_success(state, config):
     enqueue_notification(state, "recovery", title, body, body, notified, incident_id=incident_id)
 
 
-def queue_event_changes(state, config, changes):
-    language = normalize_language(config.get("language"))
+def event_message(changes, language):
     local_body, webhook_body = build_messages(changes, language)
     latest_event = changes[-1]["event"]
     heading = display_event_title(latest_event, language)
@@ -750,10 +959,46 @@ def queue_event_changes(state, config, changes):
         "AIHot Codex reset update(s) ({})".format(len(changes))
         if language == "en" else "AIHot Codex 重置动态（{}）".format(len(changes))
     )
-    enqueue_notification(
-        state, "event", title, local_body, webhook_body, enabled_channels(config),
-        webhook_title=heading, macos_title=heading, source_url=event_source_url(latest_event),
-    )
+    if changes[-1]["kind"] == "followup":
+        heading = ("Follow-up · " if language == "en" else "同轮补充 · ") + heading
+    return dict(title=title, local_body=local_body, webhook_body=webhook_body,
+                webhook_title=heading, macos_title=heading, source_url=event_source_url(latest_event))
+
+
+def queue_event_changes(state, config, changes):
+    language = normalize_language(config.get("language"))
+    channels = enabled_channels(config)
+    ids = {change["event"]["id"] for change in changes}
+    # A newer confirmation or withdrawal supersedes a failed announcement.
+    # Preserve the other events and acknowledgements of a combined message.
+    for entry in list(state["pending_notifications"]):
+        prior = entry.get("changes")
+        if entry.get("kind") != "event" or not prior:
+            continue
+        remaining = [item for item in prior if item["event"]["id"] not in ids]
+        if not remaining:
+            state["pending_notifications"].remove(entry)
+        elif len(remaining) != len(prior):
+            entry.update(event_message(remaining, entry.get("language", language)), changes=remaining)
+    if not channels:
+        return
+    # Only the displayed post is needed to rebuild an undelivered batch.
+    compact = []
+    for change in changes:
+        event = change["event"]
+        post = notification_post(event)
+        summary = {key: event[key] for key in (
+            "id", "title", "label", "status", "type", "confirmationBasis", "occurredOn",
+            "presentation", "schedule", "estimate", "url", "englishTitle", "title_en"
+        ) if key in event}
+        if post:
+            summary["posts"] = [{key: post[key] for key in (
+                "text", "originalText", "fullOriginalText", "publishedAt", "url"
+            ) if key in post}]
+        prior = change.get("previous") or {}
+        compact.append(dict(kind=change["kind"], event=summary, previous={"status": prior.get("status")}))
+    enqueue_notification(state, "event", channels=channels, language=language,
+                         changes=compact, **event_message(changes, language))
 
 
 def load_calendar_module():
@@ -853,19 +1098,52 @@ def flush_calendar(config, state, state_path):
         if calendar.get("plan_error"):
             return True
         synced = False
-        if not calendar.get("calendar_uid"):
+        colored = settings.get("color_by_type", False)
+        calendars = calendar.get("category_calendars", {})
+        if colored:
+            expected = {key: module.calendar_marker(instance_id, key) for key in module.CALENDAR_COLORS}
+            if calendars != expected:
+                calendars = module.ensure_color_calendars(instance_id)
+                calendar["category_calendars"] = calendars
+                calendar["calendar_uid"] = calendars["reset"]
+                synced = True
+            # Reconcile already-managed events even on 304. A pending change
+            # takes precedence over the old spec when its category has changed.
+            for event_id, entry in calendar["events"].items():
+                target = calendars[module.calendar_category(entry["spec"])]
+                if entry.get("calendar_uid", calendar["calendar_uid"]) != target:
+                    calendar["pending"].setdefault(event_id, entry["spec"])
+            if synced or calendar["pending"]:
+                atomic_write_json(state_path, state)
+        elif not calendar.get("calendar_uid"):
             calendar["calendar_uid"] = module.ensure_calendar(instance_id, name)
             synced = True
             atomic_write_json(state_path, state)
         for event_id in list(calendar["pending"]):
             event_spec = calendar["pending"][event_id]
             previous = calendar["events"].get(event_id, {})
-            previous_spec = previous.get("spec", {}) if isinstance(previous, dict) else {}
-            previous_notes = previous_spec.get("notes", "") if isinstance(previous_spec, dict) else ""
-            previous_uid = previous.get("uid", "") if isinstance(previous, dict) else ""
-            calendar_uid, event_uid = module.upsert_event(instance_id, event_id, event_spec, name, previous_notes, previous_uid)
-            calendar["calendar_uid"] = calendar_uid
+            previous_spec = previous.get("spec", {})
+            previous_notes = previous_spec.get("notes", "")
+            previous_uid = previous.get("uid", "")
+            origin = previous.get("calendar_uid", calendar["calendar_uid"])
+            category = module.calendar_category(event_spec) if colored else "reset"
+            target = calendars[category] if colored else calendar["calendar_uid"]
+            if previous_uid and origin != target:
+                previous_uid = module.transfer_event(instance_id, event_id, origin, target, previous_uid)
+                # Persist the new identity before applying a changed title/date.
+                previous.update(uid=previous_uid, calendar_uid=target)
+                atomic_write_json(state_path, state)
+            if previous_uid and previous_spec == event_spec:
+                event_uid = previous_uid
+            else:
+                options = {"category": category} if colored else {}
+                calendar_uid, event_uid = module.upsert_event(
+                    instance_id, event_id, event_spec, name, previous_notes, previous_uid, **options)
+                if colored and calendar_uid != target:
+                    raise module.CalendarSyncError("calendar_identifier_missing")
             calendar["events"][event_id] = {"uid": event_uid, "spec": event_spec}
+            if colored:
+                calendar["events"][event_id]["calendar_uid"] = target
             del calendar["pending"][event_id]
             synced = True
             atomic_write_json(state_path, state)
@@ -968,7 +1246,9 @@ def run_locked_check(config, state, state_path):
             changes = []
             merged_records = previous_records
         else:
-            changes, merged_records = find_changes(feed["events"], previous_records)
+            changes, merged_records = find_changes(
+                feed["events"], previous_records, feed.get("historyFrom"), feed.get("activities")
+            )
             if initialized and changes:
                 queue_event_changes(state, config, changes)
     except Exception as exc:

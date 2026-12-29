@@ -54,9 +54,25 @@ Checks AIHot's Codex reset updates every hour and sends a native macOS notificat
 - Requires macOS 11+ and Python 3. The universal notification helper app is bundled with the skill, so Xcode and Command Line Tools are not required. On first launch, macOS may ask you to approve the app in Gatekeeper and grant notification permission.
 - Notifications support persistent alerts and sound. Enable both in macOS System Settings → Notifications.
 - Click a new notification to open its source post in your default browser. Notifications delivered before this update do not support this action.
-- Optionally sync upcoming announcements with specified or estimated dates to a dedicated macOS calendar. Calendar sync is off by default and does not automatically import past events.
+- Alerts distinguish announcements, rollout progress, receipt on some accounts, and completion. An AIHOT observation describes the monitored account. Editing an older record does not move the reset to the edit date.
+- Calendar sync is off by default. A forecast spanning two days appears on the first day with the full window in its notes. Follow-ups from the same round stay together.
+- Optional color coding uses green for confirmed resets, blue for reset credits, yellow for announcements, and gray when the reset method is unclear. Events change calendars when their status changes.
 - Check monitor health, receive failure and recovery alerts, and retry pending notifications and Calendar updates.
 - Skill: [`skills/productivity/when-will-tibo-reset`](skills/productivity/when-will-tibo-reset/)
+
+**Upgrading and enabling calendar colors**
+
+Run `npx skills update when-will-tibo-reset`, then ask your agent to update the installed monitor, preserve your settings, and enable four calendar colors. Omit the color request to keep your current setup.
+
+To enable colors manually for an installed monitor, run these commands from the updated skill directory.
+
+```bash
+python3 scripts/manage.py configure --enable-calendar --calendar-colors
+python3 scripts/manage.py check
+python3 scripts/manage.py status
+```
+
+The original calendar holds confirmed resets. Three additional calendars hold the other categories. Moving an event preserves personal notes and assigns a new system ID. Migration pauses on events with custom alarms, recurrence rules, or attendees. Routine checks do not import the entire history.
 
 **Notification preview**
 

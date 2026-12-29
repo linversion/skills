@@ -56,7 +56,7 @@ class CalendarPlanTests(unittest.TestCase):
         })
         spec = calendar.build_event_spec(item, today=TODAY)
         self.assertEqual(spec["title"], "Codex · 待生效 · 发重置卡（预计）")
-        self.assertEqual((spec["start_date"], spec["end_date_exclusive"]), ("2026-12-02", "2026-12-04"))
+        self.assertEqual((spec["start_date"], spec["end_date_exclusive"]), ("2026-12-02", "2026-12-03"))
         self.assertEqual(spec["date_source"], "estimate")
 
     def test_inferred_source_date_is_marked_estimated(self):
@@ -78,21 +78,94 @@ class CalendarPlanTests(unittest.TestCase):
         self.assertEqual((spec["start_date"], spec["date_source"]), ("2026-12-15", "occurrence"))
         self.assertEqual(spec["title"], "Codex · 已确认 · 额度重置")
 
-    def test_new_confirmed_event_marks_fallback_dates_and_is_idempotent(self):
-        for field, value, expected_day, source, label in (
-            ("confirmedAt", "2026-12-14T17:00:00Z", "2026-12-15", "confirmation_post", "确认日期"),
-            ("updatedAt", "2026-12-15T08:25:05+08:00", "2026-12-15", "record_update", "记录更新日期"),
-        ):
-            with self.subTest(field=field):
-                item = event(status="confirmed", schedule=None, **{field: value})
-                state = {"events": {}, "pending": {}}
-                calendar.plan_feed(state, {"events": [item]}, today=TODAY)
-                spec = state["pending"].pop(item["id"])
-                self.assertEqual((spec["start_date"], spec["date_source"]), (expected_day, source))
-                self.assertIn(label, spec["title"])
-                state["events"][item["id"]] = {"spec": spec}
-                calendar.plan_feed(state, {"events": [item]}, today=TODAY)
-                self.assertEqual(state["pending"], {})
+    def test_metadata_edit_alone_does_not_create_a_reset(self):
+        item = event(status="confirmed", schedule=None, posts=[], updatedAt="2026-12-27T08:25:05+08:00")
+        state = {"pending": {item["id"]: {"date_source": "record_update"}}}
+        calendar.plan_feed(state, {"events": [item]}, today=TODAY)
+        self.assertEqual(state["pending"], {})
+        self.assertIsNone(calendar.build_history_event_spec(item, TODAY, dt.date(2026, 12, 31)))
+
+    def test_september_credit_edited_in_december_moves_back_and_stays_there(self):
+        item = event(type="reset_credit", status="confirmed", schedule=None,
+                     updatedAt="2026-12-27T14:36:02+08:00", confirmationBasis="receipt_review",
+                     presentation={"phase": "received", "startedAt": "2026-09-09T18:23:34Z",
+                                   "receipt": {"day": None, "verifiedAt": "2026-09-13T10:36:02+08:00"}})
+        previous = {"date_source": "record_update", "start_date": "2026-12-27",
+                    "end_date_exclusive": "2026-12-28", "notes": "通知"}
+        state = {"events": {item["id"]: {"spec": previous, "uid": "same"}}, "pending": {}}
+        calendar.plan_feed(state, {"events": [item]}, today=TODAY)
+        spec = state["pending"].pop(item["id"])
+        self.assertEqual((spec["start_date"], spec["end_date_exclusive"]), ("2026-09-10", "2026-09-11"))
+        self.assertEqual(spec["title"], "Codex · 重置卡")
+        self.assertIn("开始下发（北京时间）：2026-09-10 02:23", spec["notes"])
+        self.assertEqual(calendar.build_history_event_spec(item, dt.date(2026, 9, 1), TODAY, "通知"), spec)
+        state["events"][item["id"]]["spec"] = spec
+        item["updatedAt"] = "2027-01-01T00:00:00Z"
+        calendar.plan_feed(state, {"events": [item]}, today=TODAY)
+        self.assertEqual(state["pending"], {})
+
+    def test_recent_window_does_not_backfill_old_edits_but_repairs_existing_entries(self):
+        old = event(id="old", presentation={"phase": "in_progress", "startedAt": "2026-09-10"},
+                    schedule=None, updatedAt="2026-12-27")
+        managed = dict(old, id="managed")
+        boundary = event(id="new", status="confirmed", occurredOn="2026-12-23")
+        previous = {"date_source": "record_update", "start_date": "2026-12-27",
+                    "end_date_exclusive": "2026-12-28"}
+        state = {"events": {"managed": {"spec": previous}}}
+        feed = {"historyFrom": "2026-12-22T16:00:00Z", "events": [old, managed, boundary]}
+        calendar.plan_feed(state, feed, today=dt.date(2026, 12, 29))
+        self.assertEqual(set(state["pending"]), {"managed", "new"})
+        self.assertEqual(state["pending"]["managed"]["start_date"], "2026-09-10")
+
+    def test_review_without_day_or_start_uses_earliest_message_not_verification(self):
+        item = event(status="confirmed", confirmationBasis="receipt_review", schedule=None,
+                     posts=[{"publishedAt": "2026-09-13"}, {"publishedAt": "2026-09-09T20:00:00Z"}])
+        spec = calendar.build_event_spec(item, today=TODAY)
+        self.assertEqual(spec["start_date"], "2026-09-10")
+        self.assertIn("最早消息日期", spec["title"])
+
+    def test_confirmation_replaces_a_multiday_announcement_and_accepts_later_correction(self):
+        item = event(schedule={"from": "2026-12-29T16:00:00+08:00", "through": "2026-12-30T16:00:00+08:00"})
+        first = calendar.build_event_spec(item, today=TODAY)
+        self.assertEqual((first["start_date"], first["end_date_exclusive"]), ("2026-12-29", "2026-12-30"))
+        item.update(status="confirmed", confirmedAt="2026-12-29T18:00:00Z")
+        second = calendar.build_event_spec(item, previous=first, today=TODAY)
+        self.assertEqual((second["start_date"], second["end_date_exclusive"]), ("2026-12-30", "2026-12-31"))
+        self.assertIn("确认日期", second["title"])
+        item["occurredOn"] = "2026-12-29"
+        final = calendar.build_event_spec(item, previous=second, today=TODAY)
+        self.assertEqual((final["start_date"], final["end_date_exclusive"]), ("2026-12-29", "2026-12-30"))
+        self.assertEqual(final["date_source"], "occurrence")
+
+    def test_partial_receipt_overrides_legacy_announcement_and_expired_window(self):
+        item = event(presentation={"status": "in_progress", "phase": "mostly", "expired": True,
+                                   "startedAt": "2026-12-25", "receipt": {"day": "2026-12-26"}})
+        spec = calendar.build_event_spec(item, today=dt.date(2026, 12, 29))
+        self.assertEqual(spec["start_date"], "2026-12-26")
+        self.assertEqual(spec["title"], "Codex · 已确认重置")
+        self.assertEqual(spec["category"], "reset")
+        self.assertEqual(spec, calendar.build_history_event_spec(item, TODAY, dt.date(2026, 12, 29)))
+
+    def test_unclear_form_and_related_batches_are_not_labeled_as_another_automatic_reset(self):
+        item = event(status="confirmed", occurredOn="2026-12-28", presentation={"formUnclear": True})
+        self.assertIn("方式未说明", calendar.build_event_spec(item)["title"])
+        item["presentation"] = {"roundId": "other-id"}
+        self.assertIn("同轮补充", calendar.build_event_spec(item)["title"])
+
+    def test_announcement_uses_beijing_day_for_both_window_edges(self):
+        item = event(schedule={"from": "2026-12-01T16:00:00Z", "through": "2026-12-02T15:59:59Z"})
+        spec = calendar.build_event_spec(item, today=TODAY)
+        self.assertEqual((spec["start_date"], spec["end_date_exclusive"]), ("2026-12-02", "2026-12-03"))
+
+    def test_reclassification_refreshes_stale_calendar_notes_without_new_notification(self):
+        item = event(status="confirmed", confirmedAt="2026-12-01T17:00:00Z")
+        old = calendar.build_event_spec(item, today=TODAY, notification_notes="旧额度重置")
+        state = {"events": {item["id"]: {"spec": old}}}
+        item["type"] = "reset_credit"
+        calendar.plan_feed(state, {"events": [item]}, today=TODAY, default_notes=lambda _: "发卡")
+        spec = state["pending"][item["id"]]
+        self.assertEqual(spec["notes"], "发卡")
+        self.assertEqual(spec["start_date"], "2026-12-02")
 
     def test_history_estimate_matches_inferred_card_and_stays_stable(self):
         item = event(type="reset_credit", schedule=None, estimate={
@@ -201,6 +274,78 @@ class CalendarPlanTests(unittest.TestCase):
         ]}, today=TODAY)
         self.assertEqual(state["pending"], {})
 
+    def test_website_marks_and_dates_match_for_partial_complete_credit_and_unknown(self):
+        for phase, fields, expected in (
+            ("mostly", {"startedAt": "2026-12-26"}, "reset"),
+            ("received", {"receipt": {"day": "2026-12-26"}}, "reset"),
+            ("completed", {"startedAt": "2026-12-26"}, "reset"),
+            ("in_progress", {"startedAt": "2026-12-26"}, "reset"),
+            ("in_progress", {"receipt": {"day": "2026-12-26"}, "formUnclear": True}, "unspecified"),
+            ("in_progress", {"reportedAt": "2026-12-26"}, "pending"),
+            ("unverified", {}, "pending"),
+            ("mostly", {"counted": False}, "pending"),
+        ):
+            with self.subTest(phase=phase, fields=fields):
+                item = event(presentation=dict(fields, phase=phase))
+                spec = calendar.build_event_spec(item, today=TODAY)
+                self.assertEqual(spec["category"], expected)
+        credit = event(type="reset_credit", presentation={"phase": "in_progress", "startedAt": "2026-11-25"})
+        self.assertEqual(calendar.build_event_spec(credit)["category"], "card")
+
+    def test_cross_day_forecast_has_one_marker_and_full_beijing_window_in_notes(self):
+        item = event(presentation={"phase": "announced"}, schedule={
+            "from": "2026-12-29T08:00:00Z", "through": "2026-12-30T08:00:00Z", "precision": "date"})
+        spec = calendar.build_event_spec(item, today=TODAY)
+        self.assertEqual(spec["title"], "Codex · 重置预告")
+        self.assertEqual((spec["start_date"], spec["end_date_exclusive"]), ("2026-12-29", "2026-12-30"))
+        self.assertIn("2026-12-29 16:00 至 2026-12-30 16:00", spec["notes"])
+        updated = calendar.build_event_spec(dict(item, status="confirmed", occurredOn="2026-12-30",
+                                                  presentation={"phase": "received"}), previous=spec,
+                                            today=TODAY, notification_notes="部分到账")
+        self.assertEqual(updated["start_date"], "2026-12-30")
+        self.assertNotIn("预计时间", updated["notes"])
+
+    def test_same_round_keeps_one_uid_and_partial_snapshots_preserve_other_reports(self):
+        main = event(id="main", status="confirmed", occurredOn="2026-10-03",
+                     presentation={"roundId": "main", "phase": "completed"})
+        batch = event(id="batch", status="confirmed", occurredOn="2026-10-03",
+                      presentation={"roundId": "main", "phase": "completed", "exceptionsZh": "补发"})
+        state = {"events": {}, "pending": {}}
+        describe = lambda e: e["id"] + " 原帖"
+        calendar.plan_feed(state, {"events": [batch, main]}, default_notes=describe)
+        self.assertEqual(list(state["pending"]), ["main"])
+        spec = state["pending"].pop("main")
+        self.assertIn("main 原帖", spec["notes"])
+        self.assertIn("batch 原帖", spec["notes"])
+        self.assertEqual(spec["notes"].count("同轮补充"), 1)
+        state["events"]["main"] = {"uid": "primary", "spec": spec}
+        for feed in ([main], [batch], [main, batch]):
+            calendar.plan_feed(state, {"events": feed}, default_notes=describe)
+            self.assertFalse(state["pending"])
+        calendar.plan_feed(state, {"events": [main], "activities": [
+            {"action": "withdraw", "eventIds": ["batch"], "statusChanged": True}]}, default_notes=describe)
+        self.assertNotIn("batch 原帖", state["pending"]["main"]["notes"])
+        self.assertIn("main 原帖", state["pending"]["main"]["notes"])
+
+    def test_history_repair_only_updates_previously_managed_ids(self):
+        existing = event(status="confirmed", occurredOn="2026-12-02", presentation={"phase": "received"})
+        missing = event(id="archived", status="confirmed", occurredOn="2026-12-03")
+        state = {"events": {"event-1": {"uid": "old", "spec": {"title": "旧标题"}}}}
+        calendar.plan_feed(state, {"events": [missing, existing]}, existing_only=True)
+        self.assertEqual(list(state["pending"]), ["event-1"])
+        self.assertEqual(state["events"]["event-1"]["uid"], "old")
+        self.assertNotIn("archived", state["events"])
+
+    def test_calendar_links_and_notes_use_confirmation_and_keep_followup_link(self):
+        item = event(status="confirmed", confirmedAt="2026-10-02T21:18:00Z", presentation={"phase": "completed"},
+                     posts=[{"publishedAt": "2026-10-03T05:18:00+08:00", "url": "https://example.org/proof"},
+                            {"publishedAt": "2026-10-03T12:26:00+08:00", "url": "https://example.org/later"}])
+        spec = calendar.build_event_spec(item, notification_notes=monitor.build_messages([
+            {"event": item, "kind": "current"}])[0])
+        self.assertEqual(spec["url"], "https://example.org/proof")
+        self.assertIn(spec["url"], spec["notes"])
+        self.assertIn("后续原帖：https://example.org/later", spec["notes"])
+
     def test_apple_script_arguments_are_passed_without_interpolation(self):
         spec = calendar.build_event_spec(event(), today=TODAY)
         spec["title"] = 'Codex · 待生效 · " & malicious'
@@ -247,6 +392,60 @@ class CalendarMonitorTests(unittest.TestCase):
 
     def state(self):
         return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def test_color_calendars_have_distinct_markers_and_reuse_the_original(self):
+        with patch.object(calendar, "run_apple_script", side_effect=lambda args: args[2]) as script:
+            markers = calendar.ensure_color_calendars("instance")
+        self.assertEqual(markers["reset"], "AIHOT-CODEX-CALENDAR-instance")
+        self.assertEqual(len(set(markers.values())), 4)
+        self.assertEqual(len({tuple(call.args[0][3:]) for call in script.call_args_list}), 4)
+        self.assertEqual(calendar.calendar_category({"event_status": "withdrawn", "category": "reset"}),
+                         "unspecified")
+
+    def test_migration_moves_only_the_other_categories_and_is_repeatable(self):
+        self.config["calendar"]["color_by_type"] = True
+        markers = {key: calendar.calendar_marker("instance", key) for key in calendar.CALENDAR_COLORS}
+        entries = {key: {"uid": "old-" + key, "spec": {"category": key}} for key in markers}
+        state = monitor.prepare_state({"calendar": {"events": entries, "initialized": True,
+                                                     "calendar_uid": markers["reset"]}})
+        with patch.object(calendar, "ensure_color_calendars", return_value=markers) as ensure, \
+                patch.object(calendar, "transfer_event", side_effect=lambda *args: "new-" + args[1]) as move, \
+                patch.object(calendar, "upsert_event") as create:
+            for _ in range(2):
+                self.assertFalse(monitor.flush_calendar(self.config, state, self.state_path))
+        ensure.assert_called_once()
+        self.assertEqual(move.call_count, 3)
+        create.assert_not_called()
+        self.assertEqual(entries["reset"]["uid"], "old-reset")
+        self.assertEqual(entries["card"]["calendar_uid"], markers["card"])
+        self.assertEqual(state["calendar"]["calendar_uid"], markers["reset"])
+
+    def test_forecast_to_receipt_retries_after_transfer_without_another_copy(self):
+        self.config["calendar"]["color_by_type"] = True
+        markers = {key: calendar.calendar_marker("instance", key) for key in calendar.CALENDAR_COLORS}
+        state = monitor.prepare_state({"calendar": {
+            "initialized": True, "calendar_uid": markers["reset"], "category_calendars": markers,
+            "events": {"one": {"calendar_uid": markers["pending"], "uid": "old",
+                               "spec": {"category": "pending", "notes": "forecast"}}},
+            "pending": {"one": {"category": "reset", "notes": "confirmed"}}}})
+        with patch.object(calendar, "transfer_event", return_value="moved") as transfer, \
+                patch.object(calendar, "upsert_event", side_effect=[
+                    calendar.CalendarSyncError("timeout"), (markers["reset"], "moved")]) as update:
+            self.assertTrue(monitor.flush_calendar(self.config, state, self.state_path))
+            state = self.state()
+            self.assertEqual(state["calendar"]["events"]["one"]["uid"], "moved")
+            self.assertFalse(monitor.flush_calendar(self.config, state, self.state_path))
+        transfer.assert_called_once_with("instance", "one", markers["pending"], markers["reset"], "old")
+        self.assertEqual(update.call_args.args[-2:], ("forecast", "moved"))
+        self.assertEqual(update.call_args.kwargs["category"], "reset")
+        self.assertEqual(state["calendar"]["pending"], {})
+
+    def test_transfer_never_touches_an_unrelated_calendar(self):
+        with patch.object(calendar, "run_apple_script") as script:
+            with self.assertRaises(calendar.CalendarSyncError):
+                calendar.transfer_event("instance", "event", "personal",
+                                        calendar.calendar_marker("instance", "card"), "uid")
+            script.assert_not_called()
 
     def test_initial_full_fetch_is_forced_then_304_does_not_duplicate(self):
         future = (dt.datetime.now().astimezone().date() + dt.timedelta(days=1)).isoformat()

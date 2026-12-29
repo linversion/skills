@@ -119,6 +119,7 @@ def default_config(existing=None):
         },
         "calendar": {
             "enabled": bool(calendar.get("enabled", False)),
+            "color_by_type": bool(calendar.get("color_by_type", False)),
             "name": str(calendar.get("name") or DEFAULT_CALENDAR_NAME),
             "instance_id": str(calendar.get("instance_id") or ""),
         },
@@ -369,6 +370,12 @@ def redact_status(config):
         "last_delivery": last_delivery,
         "calendar": {
             "enabled": calendar_enabled,
+            "color_by_type": bool(calendar_config.get("color_by_type")),
+            "category_counts": {
+                key: sum(1 for entry in calendar_state.get("events", {}).values()
+                         if isinstance(entry, dict) and entry.get("calendar_uid", calendar_state.get("calendar_uid")) == marker)
+                for key, marker in calendar_state.get("category_calendars", {}).items()
+            } if isinstance(calendar_state.get("category_calendars"), dict) and isinstance(calendar_state.get("events"), dict) else {},
             "name": calendar_config.get("name", DEFAULT_CALENDAR_NAME),
             "initialized": bool(calendar_state.get("initialized")),
             "ready": bool(calendar_state.get("calendar_uid")),
@@ -446,10 +453,13 @@ def command_configure(args):
         config["calendar"]["enabled"] = True
         if not config["calendar"]["instance_id"]:
             config["calendar"]["instance_id"] = str(uuid.uuid4())
+    if args.calendar_colors:
+        config["calendar"]["color_by_type"] = True
+        config["calendar"]["name"] = "Codex · 已确认重置"
     if args.disable_calendar:
         config["calendar"]["enabled"] = False
     apply_webhook_options(config, args)
-    if args.enable_calendar and runtime_script_path().exists():
+    if (args.enable_calendar or args.calendar_colors) and runtime_script_path().exists():
         copy_runtime_scripts()
     write_config(config)
     print(json.dumps(redact_status(config), ensure_ascii=False, indent=2, sort_keys=True))
@@ -534,6 +544,7 @@ def parse_args(argv):
     calendar_group = configure.add_mutually_exclusive_group()
     calendar_group.add_argument("--enable-calendar", action="store_true", help="sync upcoming resets to a dedicated Calendar calendar")
     calendar_group.add_argument("--disable-calendar", action="store_true", help="stop calendar sync while preserving events")
+    configure.add_argument("--calendar-colors", action="store_true", help="use separate green, blue, yellow and grey reset calendars")
     add_webhook_arguments(configure)
     configure.set_defaults(handler=command_configure)
 

@@ -54,9 +54,25 @@ npx skills update app-reviews
 - macOS 11+ 和 Python 3；通用版通知辅助 App 已随技能分发，无需安装 Xcode 或 Command Line Tools。首次启动可能需要按 Gatekeeper 提示手动放行并授予通知权限。
 - 通知支持持久样式和声音提醒，需在 macOS「系统设置 → 通知」中启用。
 - 点击新版通知可用默认浏览器打开对应的来源帖子；升级前已送达的旧通知不支持跳转。
-- 可选择将有明确或预计日期的未来预告同步到 macOS 专用日历；日历同步默认关闭，不会自动补录历史事件。
+- 通知会区分预告、下发进度、部分账户到账和已完成。AIHOT 实测时间只代表观测账户。修改旧记录的时间不会被当作新的重置日期。
+- 日历同步默认关闭。开启后，跨天预告只在开始日显示，备注保留完整时间范围。同一轮的补充消息会归到一起。
+- 可以选用四色日历。绿色表示已确认重置，蓝色表示重置卡，黄色表示预告，灰色表示重置方式未说明。预告确认后自动调整分类。
 - 支持查看监控健康状态、接收故障与恢复提醒，并重试待发送通知和待同步的日历事件。
 - 技能：[`skills/productivity/when-will-tibo-reset`](skills/productivity/when-will-tibo-reset/)
+
+**升级与开启四色日历**
+
+已有用户先运行 `npx skills update when-will-tibo-reset`，再告诉 Agent「更新本机的重置监控，保留现有设置，开启四色日历」。如果想沿用单一日历，只说「更新本机的重置监控，保留现有设置」即可。
+
+也可以在更新后的技能目录中手动执行以下命令，为已安装的监控开启分色。
+
+```bash
+python3 scripts/manage.py configure --enable-calendar --calendar-colors
+python3 scripts/manage.py check
+python3 scripts/manage.py status
+```
+
+分色会将原专用日历用于已确认重置，另外创建三个日历。迁移时会保留个人备注，移动后的事件会获得新的系统标识。含自定义提醒、重复规则或受邀人的事件会暂停迁移。正常轮询不会补齐全部历史。
 
 **通知效果**
 
