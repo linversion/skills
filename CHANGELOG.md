@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0 - 2026-12-29
+
+Why did a September reset credit show up on my December calendar?
+
+AIHOT edited the record in December, and the monitor used the edit date as the credit date. I fixed that and updated both the calendar and the alerts in When will Tibo reset v0.5.0.
+
+You can now turn on four colors in Mac Calendar.
+
+- 🟢 Green for confirmed resets
+- 🔵 Blue for reset credits you can use manually
+- 🟡 Yellow for upcoming resets
+- ⚪ Gray for confirmed resets when the method is still unclear
+
+An announcement changes color when confirmed. A window from 4 p.m. on the 29th to 4 p.m. on the 30th appears just once, on the 29th. Open the event to see the full window.
+
+Alerts distinguish receipt on some accounts, a mostly complete rollout, and completion. An observation by AIHOT only tells you what happened on the account it checked.
+
+Already installed? Run `npx skills update when-will-tibo-reset`, then ask your agent to upgrade the installed Codex reset monitor, keep your settings, and enable four calendar colors. Color coding is optional and off by default.
+
 ## 0.4.1 - 2026-12-23
 
 ### Fixes
