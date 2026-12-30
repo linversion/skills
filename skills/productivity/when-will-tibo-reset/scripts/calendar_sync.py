@@ -151,11 +151,17 @@ on run argv
             else
                 set targetEvent to item 1 of matchingEvents
                 set oldNotes to description of targetEvent
+                -- Calendar saves each property separately. Extend the old interval
+                -- first when moving past it, or EventKit rejects the new start.
+                if startValue > (end date of targetEvent) then
+                    set end date of targetEvent to endValue
+                end if
+                set start date of targetEvent to startValue
+                if (end date of targetEvent) is not endValue then set end date of targetEvent to endValue
+                set allday event of targetEvent to true
+                if (start date of targetEvent) is not startValue or (end date of targetEvent) is not endValue then error "calendar date mismatch"
                 set description of targetEvent to my replaceNotes(oldNotes, previousNotes, eventNotes, startMarker, endMarker)
                 set summary of targetEvent to eventTitle
-                set start date of targetEvent to startValue
-                set end date of targetEvent to endValue
-                set allday event of targetEvent to true
             end if
             set url of targetEvent to eventURL
             return calendarMarker & tab & (uid of targetEvent)
@@ -694,6 +700,8 @@ def upsert_event(instance_id, event_id, spec, name=CALENDAR_NAME, previous_notes
     event_url, url_marker = event_url_with_marker(spec.get("url", ""), instance_id, event_id)
     start_date = dt.date.fromisoformat(spec["start_date"])
     end_date = dt.date.fromisoformat(spec["end_date_exclusive"])
+    if end_date <= start_date:
+        raise CalendarSyncError("calendar_write_failed")
     arguments = ["upsert", name, calendar_marker(instance_id, category), begin, end,
                  spec["title"], spec["notes"], event_url]
     arguments.extend(str(value) for value in (start_date.year, start_date.month, start_date.day,

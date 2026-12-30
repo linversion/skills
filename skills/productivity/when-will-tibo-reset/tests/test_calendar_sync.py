@@ -2,8 +2,10 @@ import copy
 import datetime as dt
 import importlib.util
 import json
+import subprocess
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,6 +36,32 @@ def event(**changes):
     }
     result.update(changes)
     return result
+
+
+def check_date_writes(test, intervals):
+    # Run the actual date assignments on local variables. EventKit validates
+    # every write, so checking only the final interval misses a failed move.
+    block = calendar.APPLE_SCRIPT.split("set oldNotes to description of targetEvent", 1)[1]
+    block = block.split("set allday event of targetEvent", 1)[0]
+    block = block.replace("start date of targetEvent", "oldStart").replace("end date of targetEvent", "oldEnd")
+
+    commands = []
+    for line in block.splitlines():
+        if "description of targetEvent" in line or "summary of targetEvent" in line:
+            continue
+        commands.append(line)
+        if "set oldStart to" in line or "set oldEnd to" in line:
+            commands.append('if oldStart > oldEnd then error "inverted dates"')
+    test.assertNotIn("targetEvent", "\n".join(commands))
+    cases = ", ".join("{" + ", ".join(map(str, row)) + "}" for row in intervals)
+    script = "repeat with bounds in {" + cases + "}\n" + """
+        set {oldStart, oldEnd, startValue, endValue} to contents of bounds
+    """ + "\n".join(commands) + """
+        if oldStart is not startValue or oldEnd is not endValue then error "incorrect dates"
+    end repeat
+    """
+    result = subprocess.run(["/usr/bin/osascript", "-"], input=script, text=True, capture_output=True, timeout=10)
+    test.assertEqual(result.returncode, 0, result.stderr)
 
 
 class CalendarPlanTests(unittest.TestCase):
@@ -346,6 +374,18 @@ class CalendarPlanTests(unittest.TestCase):
         self.assertIn(spec["url"], spec["notes"])
         self.assertIn("后续原帖：https://example.org/later", spec["notes"])
 
+    def test_invalid_calendar_interval_never_reaches_calendar(self):
+        spec = calendar.build_event_spec(event(), today=TODAY)
+        spec["end_date_exclusive"] = spec["start_date"]
+        with patch.object(calendar, "run_apple_script") as execute:
+            with self.assertRaises(calendar.CalendarSyncError):
+                calendar.upsert_event("instance", "event-1", spec)
+            execute.assert_not_called()
+
+    @unittest.skipUnless(Path("/usr/bin/osascript").exists(), "requires AppleScript")
+    def test_calendar_never_sees_inverted_dates_during_reschedule(self):
+        check_date_writes(self, [(0, 9, 10, 19), (10, 19, 0, 9), (0, 19, 10, 19), (0, 9, 0, 9)])
+
     def test_apple_script_arguments_are_passed_without_interpolation(self):
         spec = calendar.build_event_spec(event(), today=TODAY)
         spec["title"] = 'Codex · 待生效 · " & malicious'
@@ -419,6 +459,85 @@ class CalendarMonitorTests(unittest.TestCase):
         self.assertEqual(entries["reset"]["uid"], "old-reset")
         self.assertEqual(entries["card"]["calendar_uid"], markers["card"])
         self.assertEqual(state["calendar"]["calendar_uid"], markers["reset"])
+
+    def test_dec29_forecast_moves_to_dec30_without_duplicating_dec29(self):
+        self.config["calendar"]["color_by_type"] = True
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        first = event(id="first", status="confirmed", occurredOn="2026-12-29", schedule=None,
+                      presentation={"phase": "received", "counted": True})
+        forecast = event(id="second", presentation={"phase": "announced", "counted": False},
+                         schedule={"from": "2026-12-29T16:00:00+08:00", "through": "2026-12-30T16:00:00+08:00"})
+        receipt = dict(forecast, status="confirmed", occurredOn="2026-12-30", presentation={
+            "phase": "in_progress", "counted": True, "receipt": {
+                "day": "2026-12-30", "observed": {"from": "2026-12-30T09:43:00+08:00",
+                                                "through": "2026-12-30T10:00:00+08:00"}}})
+        updated = {"events": [first, receipt]}
+        feeds = [({"events": [first, forecast]}, '"initial"'), (updated, '"receipt"'),
+                 (None, '"receipt"'), (updated, '"replay"')]
+        green = calendar.calendar_marker("instance", "reset")
+        yellow = calendar.calendar_marker("instance", "pending")
+        # Only fake Calendar's transport. Keep the real feed planner, UID
+        # migration, AppleScript arguments, on-disk retries and notification queue.
+        writes = [green + "\tfirst-uid", yellow + "\tforecast-uid", "moved-uid",
+                  calendar.CalendarSyncError("calendar_write_failed"), green + "\tmoved-uid"]
+        with patch.object(monitor, "fetch_feed", side_effect=feeds), \
+                patch.object(calendar, "ensure_color_calendars", return_value={
+                    k: calendar.calendar_marker("instance", k) for k in calendar.CALENDAR_COLORS}), \
+                patch.object(calendar, "run_apple_script", side_effect=writes) as execute:
+            with patch.object(calendar, "plan_feed", partial(calendar.plan_feed, today=dt.date(2026, 12, 29))):
+                self.assertEqual(monitor.run_check(self.config_path), 0)
+            initial = self.state()["calendar"]["events"]
+            self.assertEqual(initial["first"]["spec"]["start_date"], "2026-12-29")
+            self.assertEqual(initial["second"]["spec"]["category"], "pending")
+            self.assertEqual(initial["second"]["spec"]["start_date"], "2026-12-29")
+            self.calls.clear()
+
+            # The color transfer succeeded, then the date write failed.
+            self.assertEqual(monitor.run_check(self.config_path), 2)
+            failed = self.state()["calendar"]
+            self.assertEqual(failed["events"]["second"]["uid"], "moved-uid")
+            self.assertEqual(failed["events"]["second"]["calendar_uid"], green)
+            self.assertEqual(list(failed["pending"]), ["second"])
+            self.assertEqual(failed["pending"]["second"]["start_date"], "2026-12-30")
+            self.assertEqual(self.calls[-1][0], "日历同步失败")
+
+            # A 304 must finish the move without another copy. Replaying the
+            # full feed must not emit another receipt or write either entry.
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+            recovered = self.state()["calendar"]
+            self.assertEqual(recovered["pending"], {})
+            self.assertIsNone(recovered["last_error"])
+            self.assertEqual(self.calls[-1][0], "日历同步已恢复")
+            self.assertEqual(monitor.run_check(self.config_path), 0)
+            self.assertEqual(self.state()["calendar"]["events"], recovered["events"])
+            self.assertEqual(len(self.calls), 3)  # receipt, failure, recovery
+
+        final = recovered["events"]
+        self.assertEqual(set(final), {"first", "second"})
+        self.assertEqual(final["first"], initial["first"])
+        self.assertEqual(final["second"]["uid"], "moved-uid")
+        self.assertEqual(final["second"]["spec"]["category"], "reset")
+        self.assertEqual(final["second"]["spec"]["start_date"], "2026-12-30")
+        self.assertIn("09:43", final["second"]["spec"]["notes"])
+        create, announce, move, failed_write, retry = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual([create[2], announce[2]], [green, yellow])
+        self.assertEqual(move[:5], ["transfer", "", green, yellow, "forecast-uid"])
+        self.assertEqual(failed_write, retry)
+        self.assertEqual((retry[0], retry[2], retry[-1]), ("upsert", green, "moved-uid"))
+        self.assertEqual(retry[14], announce[14])  # same event URL marker
+        self.assertNotEqual(retry[14], create[14])
+
+        def interval(args):
+            start = dt.date(*map(int, args[8:11]))
+            end = dt.date(*map(int, args[11:14]))
+            origin = dt.date(2026, 12, 29)
+            return int((start - origin).total_seconds()), int((end - origin).total_seconds()) - 1
+
+        self.assertEqual(interval(create), (0, 86399))
+        self.assertEqual(interval(announce), (0, 86399))
+        self.assertEqual(interval(retry), (86400, 172799))
+        if Path("/usr/bin/osascript").exists():
+            check_date_writes(self, [interval(announce) + interval(retry)])
 
     def test_forecast_to_receipt_retries_after_transfer_without_another_copy(self):
         self.config["calendar"]["color_by_type"] = True
