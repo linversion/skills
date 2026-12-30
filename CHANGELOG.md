@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1 - 2026-12-30
+
+I opened Mac Calendar this morning and thought Codex had reset twice on December 29. 😂
+
+One entry was a reset and the other was a heads-up. When the first accounts got their quota back on the 30th, the yellow heads-up turned green but stayed on the 29th.
+
+When will Tibo reset v0.5.1 fixes that. Each day now shows one reset. Once you update the monitor on your Mac, the next sync will move the entry for you. No need to delete anything.
+
 ## 0.5.0 - 2026-12-29
 
 Why did a September reset credit show up on my December calendar?
